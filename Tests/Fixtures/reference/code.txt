@@ -1,0 +1,55 @@
+import Foundation
+
+/// A booking of one room for part of a day. Minutes are counted from midnight.
+struct Booking: Codable, Hashable, Sendable {
+    let room: String
+    let start: Int
+    let end: Int
+    var owner: String
+    var attendees: [String] = []
+
+    var minutes: Int { end - start }
+
+    func overlaps(_ other: Booking) -> Bool {
+        room == other.room && start < other.end && other.start < end
+    }
+}
+
+enum ScheduleError: Error, CustomStringConvertible {
+    case empty(Booking)
+    case taken(by: Booking)
+
+    var description: String {
+        switch self {
+        case .empty(let booking): "the booking of \(booking.room) has no length"
+        case .taken(let other): "\(other.room) is taken by \(other.owner) from \(clock(other.start)) to \(clock(other.end))"
+        }
+    }
+}
+
+func clock(_ minute: Int) -> String {
+    String(format: "%02d:%02d", minute / 60, minute % 60)
+}
+
+actor Schedule {
+    private var days: [Int: [Booking]] = [:]
+
+    func add(_ booking: Booking, on day: Int) throws {
+        guard booking.minutes > 0 else { throw ScheduleError.empty(booking) }
+        var list = days[day, default: []]
+        if let clash = list.first(where: { $0.overlaps(booking) }) {
+            throw ScheduleError.taken(by: clash)
+        }
+        let index = list.firstIndex { $0.start > booking.start } ?? list.endIndex
+        list.insert(booking, at: index)
+        days[day] = list
+    }
+
+    /// The free stretches of a room between eight in the morning and six in the evening.
+    func gaps(in room: String, on day: Int) -> [Range<Int>] {
+        var free: [Range<Int>] = []
+        var cursor = 8 * 60
+        for booking in days[day, default: []] where booking.room == room {
+            if booking.start > cursor { free.append(cursor..<booking.start) }
+            cursor = max(cursor, booking.end)
+        }

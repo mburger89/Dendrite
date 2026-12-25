@@ -1,0 +1,7 @@
+.build/
+build/
+captures/
+.superpowers/
+*.trace
+*.gputrace
+.DS_Store
