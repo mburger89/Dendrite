@@ -1,8 +1,10 @@
 // Causal attention with an online softmax.
 //
-// One `attend` threadgroup takes one key/value head, a block of query rows (6 query heads each) and a chunk of the
-// stored keys. The queries lie as [kv head][row][6 heads][256], so a block's queries are neighbours and its tiles of 8
-// load straight from them, in float. Rounded to half, as llama.cpp does it, the result moves by up to 4e-4.
+// Compiled for a model's head counts (`HeadCounts`): DNR_QUERY_HEADS query heads over 4 key/value heads.
+//
+// One `attend` threadgroup takes one key/value head, a block of query rows (PER_KV query heads each) and a chunk of the
+// stored keys. The queries lie as [kv head][row][PER_KV heads][256], so a block's queries are neighbours and its tiles
+// of 8 load straight from them, in float. Rounded to half, as llama.cpp does it, the result moves by up to 4e-4.
 // It goes through the keys in steps: score a step with 8x8 simdgroup matrices (queries x keys), turn the
 // scores into weights against the largest score so far (threadgroup memory), rescale the sums it already has, and add
 // weights x values. Every simdgroup keeps its own 8x8 tiles of the sums in registers from start to end.
@@ -22,6 +24,8 @@ struct AttentionParameters {
     uint queries_per_unit;
 };
 
+constant constexpr uint QUERY_HEADS = DNR_QUERY_HEADS;
+constant constexpr uint PER_KV = QUERY_HEADS / 4;    // query heads that read each key/value head
 constant float NO_SCORE = -1e30f;
 constant float SCORE_SCALE = 1.0f / 16.0f;  // 1 / sqrt(256)
 
@@ -46,17 +50,17 @@ kernel void attend(const device float* queries [[buffer(0)]],
     const uint kv = unit_position.z;
     const uint first_row = block * p.rows_per_block;
     const uint block_rows = min(p.rows_per_block, p.rows - first_row);
-    const uint count = block_rows * 6;          // Queries that exist: row by row, six heads each.
+    const uint count = block_rows * PER_KV;     // Queries that exist: row by row, PER_KV heads each.
     const uint tiles = (count + 7) / 8;         // Tiles of 8 queries.
     const uint padded = tiles * 8;             // The last tile may read a few queries past the block; unused.
     const uint step = p.keys_per_step;
 
-    const device float* q = queries + (kv * p.rows + first_row) * 6 * 256;
+    const device float* q = queries + (kv * p.rows + first_row) * PER_KV * 256;
     for (uint i = thread_index; i < tiles * 64; i += threads) rescale[i] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // This thread's query, if it has one: the keys it may see, its largest score and the sum of its weights.
-    const uint visible = p.position + first_row + thread_index / 6 + 1;
+    const uint visible = p.position + first_row + thread_index / PER_KV + 1;
     float largest = NO_SCORE;
     float total = 0;
 
@@ -146,8 +150,8 @@ kernel void attend_merge(const device float4* sums [[buffer(0)]],
     const uint head = position.x;
     const uint row = position.y;
     const uint block = row / p.rows_per_block;
-    const uint query = (row % p.rows_per_block) * 6 + head % 6;
-    const uint first_unit = (head / 6 * p.blocks + block) * p.chunks;
+    const uint query = (row % p.rows_per_block) * PER_KV + head % PER_KV;
+    const uint first_unit = (head / PER_KV * p.blocks + block) * p.chunks;
 
     float largest = NO_SCORE;
     for (uint c = 0; c < p.chunks; c++) {
@@ -162,6 +166,6 @@ kernel void attend_merge(const device float4* sums [[buffer(0)]],
         sum += share * sums[at * 64 + i];
         total += share * stat.y;
     }
-    const float4 gate = qg[(row * 24 + head) * 128 + 64 + i];
-    output[(row * 24 + head) * 64 + i] = sum / total / (1.0f + exp(-gate));
+    const float4 gate = qg[(row * QUERY_HEADS + head) * 128 + 64 + i];
+    output[(row * QUERY_HEADS + head) * 64 + i] = sum / total / (1.0f + exp(-gate));
 }

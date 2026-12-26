@@ -1,6 +1,6 @@
 /// Fails unless the state saved with a case is what the steps before it (`before`, oldest first) must have left behind, so
 /// that a tensor taken from the wrong layer cannot pass as state.
-func checkState(_ saved: CapturedCase, after before: [CapturedCase]) throws {
+func checkState(_ saved: CapturedCase, after before: [CapturedCase], guessingLayer: Int?) throws {
     func same(_ name: String, _ expected: [Float]) throws {
         let values = try saved.values(name)
         guard values == expected else {
@@ -15,7 +15,7 @@ func checkState(_ saved: CapturedCase, after before: [CapturedCase]) throws {
         }
         return
     }
-    for layer in ["3", "64"] {
+    for layer in ["3"] + (guessingLayer.map { ["\($0)"] } ?? []) {
         for part in ["k", "v"] {
             // The cache holds f16.
             let rows = try before.flatMap { try $0.values("\(layer).\(part)") }

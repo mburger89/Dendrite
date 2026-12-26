@@ -40,6 +40,11 @@ enum QuickHeadCommand: ProofCommand {
         let file = try GGUFFile(url: URL(fileURLWithPath: path))
         let gpu = try GPU()
         let weights = try WeightMatrix(gpu: gpu, file: file, name: "output.weight")
+        // The saved states are read as rows of the 27B's width: a narrower table would give figures that mean nothing.
+        guard weights.inputs == width else {
+            throw ProofFailure("quickhead is for the 27B only (rows of \(width)): this file's output table takes rows of "
+                + "\(weights.inputs)")
+        }
         switch try option("part", in: arguments) {
         case "time":
             try time(gpu: gpu, weights: weights, states: states)

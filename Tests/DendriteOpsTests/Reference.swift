@@ -77,20 +77,54 @@ private func unpackQ6(_ b: [UInt8], into w: inout [Float]) {
     }
 }
 
-/// The weights of packed (or F32) bytes, in order.
+private func unpackQ4(_ b: [UInt8], into w: inout [Float]) {
+    let d = half(b[0], b[1]), dmin = half(b[2], b[3])
+    let s = b[4..<16].map(Int.init)
+    var scale = [Int](repeating: 0, count: 8), minimum = scale
+    for j in 0..<4 {
+        scale[j] = s[j] & 63
+        minimum[j] = s[j + 4] & 63
+        scale[j + 4] = (s[j + 8] & 15) | (s[j] >> 6) << 4
+        minimum[j + 4] = (s[j + 8] >> 4) | (s[j + 4] >> 6) << 4
+    }
+    for g in 0..<4 {
+        for l in 0..<32 {
+            let q = Int(b[16 + 32 * g + l])
+            w[64 * g + l] = d * Float(scale[2 * g]) * Float(q & 15) - dmin * Float(minimum[2 * g])
+            w[64 * g + 32 + l] = d * Float(scale[2 * g + 1]) * Float(q >> 4) - dmin * Float(minimum[2 * g + 1])
+        }
+    }
+}
+
+private func unpackQ8(_ b: [UInt8], into w: inout [Float]) {
+    let d = half(b[0], b[1])
+    for i in 0..<32 { w[i] = d * Float(Int8(bitPattern: b[2 + i])) }
+}
+
+/// A BF16 value is the upper half of a float.
+func bfloat(_ low: UInt8, _ high: UInt8) -> Float {
+    Float(bitPattern: (UInt32(low) | UInt32(high) << 8) << 16)
+}
+
+/// The weights of packed (or unpacked) bytes, in order.
 func unpack(_ type: TensorType, _ bytes: [UInt8]) -> [Float] {
     if type == .f32 {
         return bytes.withUnsafeBytes { raw in (0..<bytes.count / 4).map { raw.loadUnaligned(fromByteOffset: 4 * $0, as: Float.self) } }
     }
+    if type == .bf16 {
+        return stride(from: 0, to: bytes.count, by: 2).map { bfloat(bytes[$0], bytes[$0 + 1]) }
+    }
     var out: [Float] = []
-    out.reserveCapacity(bytes.count / type.blockBytes * 256)
-    var w = [Float](repeating: 0, count: 256)
+    out.reserveCapacity(bytes.count / type.blockBytes * type.blockElements)
+    var w = [Float](repeating: 0, count: type.blockElements)
     for start in stride(from: 0, to: bytes.count, by: type.blockBytes) {
         let block = Array(bytes[start..<start + type.blockBytes])
         switch type {
         case .iq4_XS: unpackIQ4(block, into: &w)
         case .q5_K: unpackQ5(block, into: &w)
         case .q6_K: unpackQ6(block, into: &w)
+        case .q4_K: unpackQ4(block, into: &w)
+        case .q8_0: unpackQ8(block, into: &w)
         default: fatalError("no reference for \(type)")
         }
         out += w
@@ -99,23 +133,31 @@ func unpack(_ type: TensorType, _ bytes: [UInt8]) -> [Float] {
 }
 
 /// Random blocks of a type. Every byte is random except the `d`s, which must be finite: they are small halves of
-/// either sign, many of them subnormal, as in the model.
+/// either sign, many of them subnormal, as in the model. F32 and BF16 are numbers between -1 and 1.
 func randomBytes(_ type: TensorType, elements: Int, using random: inout Random) -> [UInt8] {
     if type == .f32 {
         return (0..<elements).map { _ in Float.random(in: -1...1, using: &random) }.withUnsafeBytes { Array($0) }
     }
-    let blocks = elements / 256, size = type.blockBytes
+    if type == .bf16 {
+        return (0..<elements).flatMap { _ in
+            let bits = Float.random(in: -1...1, using: &random).bitPattern
+            return [UInt8(truncatingIfNeeded: bits >> 16), UInt8(truncatingIfNeeded: bits >> 24)]
+        }
+    }
+    let blocks = elements / type.blockElements, size = type.blockBytes
     var bytes = [UInt8](repeating: 0, count: blocks * size)
     for i in bytes.indices { bytes[i] = UInt8(truncatingIfNeeded: random.next()) }
     for block in 0..<blocks {
         let places: [Int] = switch type {
-        case .iq4_XS: [0]
-        case .q5_K: [0, 2]
-        default: [208]
+        case .iq4_XS, .q8_0: [0]
+        case .q4_K, .q5_K: [0, 2]
+        case .q6_K: [208]
+        default: fatalError("no random blocks for \(type)")
         }
         for place in places {
             var bits = UInt16.random(in: 1...0x0900, using: &random)
-            if type != .q5_K && Bool.random(using: &random) { bits |= 0x8000 }
+            // The quantizers of Q4_K and Q5_K write a `dmin` and a `d` that are not negative.
+            if type != .q4_K && type != .q5_K && Bool.random(using: &random) { bits |= 0x8000 }
             bytes[block * size + place] = UInt8(bits & 255)
             bytes[block * size + place + 1] = UInt8(bits >> 8)
         }
@@ -164,22 +206,32 @@ func worstRowError(_ ours: [Float], _ reference: [Float], outputs: Int) -> Doubl
 }
 
 /// A GGUF file holding one matrix, written to a temporary place, opened and removed. The mapping outlives the name.
-func matrixFile(_ type: TensorType, inputs: Int, outputs: Int, bytes: [UInt8]) throws -> GGUFFile {
+/// `before` bytes of another tensor put the matrix further on; it takes a multiple of 32.
+func matrixFile(_ type: TensorType, inputs: Int, outputs: Int, bytes: [UInt8], before: Int = 0) throws -> GGUFFile {
     precondition(bytes.count == inputs / type.blockElements * type.blockBytes * outputs)
     var data = Data()
     func integer<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
     data.append(contentsOf: "GGUF".utf8)
     integer(UInt32(3))
-    integer(UInt64(1))  // tensors
+    integer(UInt64(before > 0 ? 2 : 1))  // tensors
     integer(UInt64(0))  // metadata entries
+    if before > 0 {
+        integer(UInt64(1))
+        data.append(contentsOf: "v".utf8)
+        integer(UInt32(1))
+        integer(UInt64(before / 4))
+        integer(TensorType.f32.rawValue)
+        integer(UInt64(0))
+    }
     integer(UInt64(1))
     data.append(contentsOf: "w".utf8)
     integer(UInt32(2))
     integer(UInt64(inputs))
     integer(UInt64(outputs))
     integer(type.rawValue)
-    integer(UInt64(0))
+    integer(UInt64(before))
     while data.count % 32 != 0 { data.append(0) }
+    data.append(contentsOf: [UInt8](repeating: 0, count: before))
     data.append(contentsOf: bytes)
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("dendrite-\(UUID().uuidString).gguf")
     try data.write(to: url)
@@ -188,3 +240,11 @@ func matrixFile(_ type: TensorType, inputs: Int, outputs: Int, bytes: [UInt8]) t
 }
 
 let modelPath = ProcessInfo.processInfo.environment["DENDRITE_MODEL"]
+
+/// For what was written down from the 27B IQ4_XS file alone, told by its size: a fault in how types or shapes are
+/// read must fail those tests, not skip them.
+let namesThe27BIQ4File: Bool = {
+    guard let modelPath else { return false }
+    let file = URL(fileURLWithPath: modelPath).resolvingSymlinksInPath()
+    return (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == 15_309_039_200
+}()

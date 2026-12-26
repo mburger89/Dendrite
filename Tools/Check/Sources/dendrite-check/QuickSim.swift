@@ -5,6 +5,7 @@ import Foundation
 /// products, for the GPU kernels to be checked against (`dendrite-proof quickhead --part check --sim`): one bit a weight
 /// with a scale to 256, less the mean row, turned, a 4-bit state scaled so that nothing clips, the best 128.
 func quickSim(modelPath: String, out: URL) throws {
+    try requireStudyFile(modelPath)
     let width = 5120, blockTokens = 2048, kept = 128
     let states = try Data(contentsOf: out.appendingPathComponent("states.f32")).withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
     let n = states.count / width

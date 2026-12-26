@@ -36,9 +36,50 @@ final class MatMulRow: MatMulKernel {
         _ = try pipeline(w)
     }
 
+    /// The simdgroups that share one output of a matrix of this type and width. Timed on an M6: Q4_K at 2560, 4096 and
+    /// 5120, Q8_0 at 4096 and 12288, BF16 at 4096. Q8_0 at 2560, which only a very small matrix has, was not timed. Where
+    /// nothing was clearly faster than three, it is three, as for the older formats. Eight are about 3 % faster than
+    /// three for Q8_0 and Q4_K at 4096, two about 8 % for Q4_K at 2560.
+    static func simdgroups(_ type: TensorType, inputs: Int) -> Int {
+        switch (type, inputs) {
+        case (.q8_0, 4096), (.q4_K, 4096): 8
+        case (.q4_K, 2560): 2
+        default: simdgroups
+        }
+    }
+
+    /// The split a pipeline can hold: the wanted one, or three where it allows too few threads for that.
+    static func simdgroups(_ wanted: Int, mostThreads: Int) -> Int {
+        32 * wanted <= mostThreads ? wanted : simdgroups
+    }
+
+    /// The threads that make one output of this matrix with this pipeline.
+    private static func threadsPerRow(_ w: WeightMatrix, _ pipeline: any MTLComputePipelineState) -> Int {
+        32 * simdgroups(simdgroups(w.type, inputs: w.inputs), mostThreads: pipeline.maxTotalThreadsPerThreadgroup)
+    }
+
+    /// The name of a type in the second row kernel's, or nil for the types of the first one.
+    private static func newer(_ type: TensorType) -> String? {
+        switch type {
+        case .q4_K: "q4"
+        case .q8_0: "q8"
+        case .bf16: "bf16"
+        default: nil
+        }
+    }
+
     private func pipeline(_ w: WeightMatrix) throws -> any MTLComputePipelineState {
-        // Every packed type has 8 units of 32 weights in each 256, shared among the threadgroup's threads. F32 takes
-        // single weights and uses neither of the two numbers about units.
+        if let format = Self.newer(w.type) {
+            let pipeline = try library.pipeline("matmul_rows_\(format)", constants: [:])
+            try Self.check(pipeline, threads: Self.threadsPerRow(w, pipeline))
+            return pipeline
+        }
+        // Every packed type is shared among the threadgroup's threads in units of 32 weights. F32 rows are of any
+        // width and use neither of the two numbers about units.
+        switch w.type {
+        case .f32, .q5_K, .q6_K, .iq4_XS: break
+        default: throw MatMulError.unsupportedType(w.type)
+        }
         let units = w.inputs / 32, threads = Self.threads
         let pipeline = try library.pipeline("matmul_row", constants: [
             0: Int32(w.type.rawValue), 1: Int32((units + threads - 1) / threads), 2: units % threads == 0 ? 1 : 0,
@@ -52,6 +93,21 @@ final class MatMulRow: MatMulKernel {
                 output: any MTLBuffer, outputOffset: Int, rows: Int) throws {
         let pipeline = try pipeline(w)
         var inputs = UInt32(w.inputs)
+        if Self.newer(w.type) != nil {
+            var rowBytes = UInt32(w.rowBytes)
+            let threads = Self.threadsPerRow(w, pipeline)
+            e.setComputePipelineState(pipeline)
+            e.setBuffer(w.buffer, offset: w.offset, index: 0)
+            e.setBytes(&inputs, length: 4, index: 3)
+            e.setBytes(&rowBytes, length: 4, index: 4)
+            for row in 0..<rows {
+                e.setBuffer(input, offset: inputOffset + row * w.inputs * 4, index: 1)
+                e.setBuffer(output, offset: outputOffset + row * w.outputs * 4, index: 2)
+                e.dispatchThreadgroups(MTLSize(width: w.outputs, height: 1, depth: 1),
+                                       threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+            }
+            return
+        }
         e.setComputePipelineState(pipeline)
         e.setBuffer(w.buffer, offset: w.offset, index: 0)
         e.setBytes(&inputs, length: 4, index: 3)

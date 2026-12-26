@@ -15,6 +15,10 @@ public struct FollowedReply: Sendable {
 public final class FollowingWriter {
     private let planner: GuessPlanner?
 
+    /// What a round's cost is measured with. A test puts in a clock of its own, so that what the planner does, and with
+    /// it the steps, does not depend on how busy the machine is.
+    var now: () -> ContinuousClock.Instant = { ContinuousClock().now }
+
     public init(guessing: Bool, atMost: Int = 7) {
         planner = guessing ? GuessPlanner(most: atMost) : nil
     }
@@ -25,7 +29,7 @@ public final class FollowingWriter {
         var tokens: [Int32] = [], rounds: [RoundTime] = []
         var differing = 0
         let statistics = try writeText(model, bytes: bytes, endOfText: endOfText, prompt: prompt, settings: settings,
-                                       limit: limit, planner: planner, onToken: { tokens.append($0) },
+                                       limit: limit, planner: planner, now: now, onToken: { tokens.append($0) },
                                        onTime: { rounds.append($0) }, given: given,
                                        onDiffer: { differing += 1 }) { _ in true }
         return FollowedReply(tokens: tokens, differing: differing, rounds: rounds, statistics: statistics)

@@ -7,10 +7,12 @@
 #          later llama.cpp then ours
 #   plain  neither guesses, prompts 0, 3 and 7: one hold for each mode, ours, llama.cpp's, llama.cpp's, ours
 #   four   as guess, with llama.cpp asking for at most 4 guesses, as Bismuth did; only when asked for
-#   --quick  one hold with 2 prompts of 40 tokens, to see that everything works; its figures mean nothing
+#   --quick  one hold with 2 prompts of 40 tokens, to see that everything works; its figures mean nothing. Its replies
+#          are kept as RAW.quick.texts-*, so that a full run with the same RAW does not follow them
 #   RAW gets every line, and the followed replies are kept beside it (RAW.texts-greedy.json, -sampled.json), written
-#   first if they are not there. Running a part again appends, and the summary takes the latest run of each hold.
-#   DENDRITE_MODEL   names the model file
+#   first if they are not there. RAW and the replies name the model that made them, and are
+#   refused for another. Running a part again appends, and the summary takes the latest run of each hold.
+#   DENDRITE_MODEL   names the model file; RAW says which of the tried files it is by its short name
 #   GUESS_HOLD       what every hold is run with (default: this folder's scripts/gpu.sh --timed --limit 8)
 #   GUESS_HEAD       quick (default) or full: what our guesses are scored with
 #   GUESS_ONLY       names of holds, as the "## hold" lines of RAW give them: only these are run, to repeat some
@@ -20,6 +22,9 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OURS="$ROOT/.build/release/dendrite-proof"
 LLAMA="$ROOT/Tools/Check/.build/release/dendrite-check"
+
+# The model file as records know it: its short name and its size.
+model_id() { echo "$("$LLAMA" name --model "$DENDRITE_MODEL" || echo unknown) $(wc -c <"$DENDRITE_MODEL" | tr -d ' ') bytes"; }
 
 # Waits up to a minute for the memory the last process held. The model must not be loaded without it.
 room() {
@@ -39,19 +44,24 @@ if [ "${1:-}" = "--hold" ]; then
     RAW=$2
     shift 2
     QUICK=${GUESS_QUICK:-}
+    # Where the replies to follow are: a quick run's are short, so they have names of their own.
+    REPLIES=$RAW${QUICK:+.quick}.texts
     # So that the first load reads from the file cache like all the others.
     cat "$DENDRITE_MODEL" >/dev/null
+    # Into the records, which name no path or file.
+    echo "guess-compare: model $(model_id)"
     for each in "$@"; do
         IFS=: read -r turn engine arm mode prompts <<<"$each"
         room
         status=0
         if [ "$turn" = texts ]; then
             echo "guess-compare: writing the $engine replies to follow" >&2
-            "$LLAMA" guess-texts --model "$DENDRITE_MODEL" --out "$RAW.texts-$engine.json" --mode "$engine" \
+            "$LLAMA" guess-texts --model "$DENDRITE_MODEL" --out "$REPLIES-$engine.json" --mode "$engine" \
                 ${QUICK:+--quick yes} || status=$?
+            [ "$status" != 0 ] || model_id >"$REPLIES-$engine.json.model"
         else
             echo "guess-compare: $arm $mode, turn $turn, $engine, prompts $prompts" >&2
-            options=(--model "$DENDRITE_MODEL" --texts "$RAW.texts-$mode.json" --arm "$arm" --mode "$mode"
+            options=(--model "$DENDRITE_MODEL" --texts "$REPLIES-$mode.json" --arm "$arm" --mode "$mode"
                 --turn "$turn" --prompts "$prompts")
             if [ "$engine" = ours ]; then
                 "$OURS" guess-speed "${options[@]}" --head "${GUESS_HEAD:-quick}" ${QUICK:+--quick} || status=$?
@@ -86,6 +96,21 @@ for program in "$OURS" "$LLAMA"; do
     [ -x "$program" ] || { echo "guess-compare: build first: $program is missing" >&2; exit 2; }
 done
 RAW=$(cd "$(dirname "$RAW")" && pwd)/$(basename "$RAW")
+# RAW holds one model file's figures: the summary takes the latest run of each hold and would mix two files' silently.
+MODEL_ID=$(model_id)
+if [ -s "$RAW" ] && [ "$(grep '^## model ' "$RAW" | sort -u)" != "## model $MODEL_ID" ]; then
+    echo "guess-compare: $RAW is of another model, or names none (this one: $MODEL_ID); give another RAW" >&2
+    exit 2
+fi
+# The followed replies too: another file's would be followed without an error, as the prompts are the same tokens.
+for mode in greedy sampled; do
+    texts=$RAW.texts-$mode.json
+    if [ -z "$QUICK" ] && [ -f "$texts" ] && [ "$(cat "$texts.model" 2>/dev/null)" != "$MODEL_ID" ]; then
+        echo "guess-compare: $texts was written by another model, or names none; remove it or give another RAW" >&2
+        exit 2
+    fi
+done
+[ -s "$RAW" ] || echo "## model $MODEL_ID" >>"$RAW"
 cd "$ROOT"  # gpu.sh finds its locks from the folder it is started in.
 export GUESS_QUICK=$QUICK
 read -r -a RUNNER <<<"${GUESS_HOLD:-$ROOT/scripts/gpu.sh --timed --limit 8}"

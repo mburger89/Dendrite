@@ -41,6 +41,9 @@ after the fixes of the final review (8e05e54). The tables were not replaced by t
 | 8 | 99.85 % | 100.00 % | 3 | 0 | 0.007 % |
 | 1 | 99.85 % | 100.00 % | 3 | 0 | 0.002 % |
 
+A later build gives 3 other picks at every step size and distances of 0.034 / 0.008 / 0.000 % (512 / 8 / 1), see
+[more Qwen models](smaller-qwen-results.md). The figures here are those of the earlier build.
+
 | step | text | Dendrite | llama.cpp batched | llama.cpp single |
 | --- | --- | --- | --- | --- |
 | 512 | code | -0.644902 | -0.644883 | -0.644918 |

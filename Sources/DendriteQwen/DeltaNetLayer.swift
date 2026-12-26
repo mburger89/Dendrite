@@ -27,26 +27,29 @@ public final class DeltaNetWorkspace {
 
     let shared: LayerWorkspace
     let net: DeltaNet
+    public var heads: HeadCounts { shared.heads }
+    var shape: DeltaNetShape { net.shape }
     public var width: Int { shared.width }
     public var feedForwardWidth: Int { shared.feedForwardWidth }
     public var maxRows: Int { shared.maxRows }
 
-    public convenience init(gpu: GPU, width: Int = 5120, feedForwardWidth: Int = 17408, maxRows: Int = 512) throws {
-        try self.init(shared: LayerWorkspace(gpu: gpu, width: width, feedForwardWidth: feedForwardWidth,
+    public convenience init(gpu: GPU, heads: HeadCounts, width: Int = 5120, feedForwardWidth: Int = 17408,
+                            maxRows: Int = 512) throws {
+        try self.init(shared: LayerWorkspace(gpu: gpu, heads: heads, width: width, feedForwardWidth: feedForwardWidth,
                                              maxRows: maxRows))
     }
 
     public init(shared: LayerWorkspace) throws {
         self.shared = shared
-        net = try DeltaNet(gpu: shared.gpu, maxRows: shared.maxRows)
+        net = try DeltaNet(gpu: shared.gpu, heads: shared.heads, maxRows: shared.maxRows)
     }
 
     /// How many values a row of this value has.
     public func columns(_ value: Value) -> Int {
         switch value {
-        case .qkv: DeltaNetShape.channels
-        case .z, .normGated: DeltaNetShape.outputs
-        case .alpha, .betaRaw: DeltaNetShape.valueHeads
+        case .qkv: shape.channels
+        case .z, .normGated: shape.outputs
+        case .alpha, .betaRaw: shape.valueHeads
         case .attnNorm, .attnOut, .attnResidual, .postNorm, .ffnOut: width
         case .ffnGate, .ffnUp, .ffnSwiglu: feedForwardWidth
         }
@@ -100,12 +103,13 @@ public final class DeltaNetLayer {
     ///
     /// This makes a workspace of its own, about 240 MB. With more than one layer, make one `DeltaNetWorkspace` and
     /// use the other initialiser.
-    public convenience init(gpu: GPU, file: GGUFFile, index: Int, maxGuesses: Int) throws {
+    public convenience init(gpu: GPU, file: GGUFFile, index: Int, heads: HeadCounts, maxGuesses: Int) throws {
         let gate = try file.tensor("blk.\(index).ffn_gate.weight")
         guard gate.shape.count == 2 else {
             throw DeltaNetLayerError.wrongShape(tensor: gate.name, expected: [0, 0], found: gate.shape)
         }
-        try self.init(workspace: DeltaNetWorkspace(gpu: gpu, width: gate.shape[0], feedForwardWidth: gate.shape[1]),
+        try self.init(workspace: DeltaNetWorkspace(gpu: gpu, heads: heads, width: gate.shape[0],
+                                                   feedForwardWidth: gate.shape[1]),
                       file: file, index: index, maxGuesses: maxGuesses)
     }
 
@@ -115,7 +119,7 @@ public final class DeltaNetLayer {
         self.workspace = workspace
         let gpu = workspace.shared.gpu
         let prefix = "blk.\(index)."
-        let width = workspace.width, wide = workspace.feedForwardWidth
+        let width = workspace.width, wide = workspace.feedForwardWidth, shape = workspace.shape
 
         func matrix(_ name: String, _ inputs: Int, _ outputs: Int) throws -> WeightMatrix {
             let weights = try WeightMatrix(gpu: gpu, file: file, name: prefix + name + ".weight", mapped: mapped)
@@ -125,11 +129,11 @@ public final class DeltaNetLayer {
             }
             return weights
         }
-        attnQKV = try matrix("attn_qkv", width, DeltaNetShape.channels)
-        attnGate = try matrix("attn_gate", width, DeltaNetShape.outputs)
-        ssmAlpha = try matrix("ssm_alpha", width, DeltaNetShape.valueHeads)
-        ssmBeta = try matrix("ssm_beta", width, DeltaNetShape.valueHeads)
-        ssmOut = try matrix("ssm_out", DeltaNetShape.outputs, width)
+        attnQKV = try matrix("attn_qkv", width, shape.channels)
+        attnGate = try matrix("attn_gate", width, shape.outputs)
+        ssmAlpha = try matrix("ssm_alpha", width, shape.valueHeads)
+        ssmBeta = try matrix("ssm_beta", width, shape.valueHeads)
+        ssmOut = try matrix("ssm_out", shape.outputs, width)
         ffnGate = try matrix("ffn_gate", width, wide)
         ffnUp = try matrix("ffn_up", width, wide)
         ffnDown = try matrix("ffn_down", wide, width)
@@ -149,7 +153,8 @@ public final class DeltaNetLayer {
         } else {
             1e-6
         }
-        state = try DeltaNetState(gpu: gpu, weights: DeltaNetWeights(file: file, index: index),
+        state = try DeltaNetState(gpu: gpu, heads: workspace.heads,
+                                  weights: DeltaNetWeights(file: file, index: index, heads: workspace.heads),
                                   maxRollback: maxGuesses + 1)
     }
 

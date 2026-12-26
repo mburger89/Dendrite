@@ -30,7 +30,7 @@ final class OutputTable {
         vocabulary = configuration.vocabulary
         epsilon = configuration.epsilon
         chunks = (vocabulary + Self.chunk - 1) / Self.chunk
-        weights = try WeightMatrix(gpu: gpu, file: file, name: "output.weight", mapped: mapped)
+        weights = try WeightMatrix(gpu: gpu, file: file, name: configuration.outputTensor, mapped: mapped)
         normWeight = try file.withBytes(of: file.tensor("output_norm.weight")) { try gpu.buffer(copying: $0) }
         let library = try KernelLibrary(gpu: gpu, sources: ["argmax.metal"], bundle: OpsKernels.bundle)
         findChunks = try library.pipeline("argmax_chunks", constants: [:])

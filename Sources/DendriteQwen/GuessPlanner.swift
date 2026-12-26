@@ -39,8 +39,8 @@ final class GuessPlanner {
         right = [Double](repeating: 1.4, count: most)
         guessed = [Double](repeating: 2, count: most)
         costs = [[Double]](repeating: [], count: most + 1)
-        current = fixed ?? Self.start
-        next = fixed ?? Self.start
+        current = fixed ?? min(Self.start, most)
+        next = current
     }
 
     /// Takes a finished round: the guesses it made, the tokens it wrote and what it cost. A round cut short by a limit
@@ -68,11 +68,11 @@ final class GuessPlanner {
         rounds += 1
         next = current
         if rounds == 1 {
-            next = 1  // two early rounds, so that there are costs to compare
+            next = min(1, most)  // two early rounds, so that there are costs to compare
         } else if rounds == 2 {
             next = min(3, most)
         } else if current == 0, count > 0, hits == count, !costs[0].isEmpty {
-            next = 1  // guesses seem to pay again: look further while they are right
+            next = min(1, most)  // guesses seem to pay again: look further while they are right
         } else if rounds % Self.deeperEvery == 0 {
             next = min(current + 1, most)
         } else if rounds % Self.shallowerEvery == Self.deeperEvery / 2 {

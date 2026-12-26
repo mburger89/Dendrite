@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import dendrite_check
 
@@ -37,6 +38,23 @@ private final class FakeLayer: DraftingLayer {
         #expect(text.second == [[71, 702], [82, 813], [54, 535]])
         #expect(text.best == [[3, 3], [3, 3], [3, 3]])
         #expect(text.gap == [[2, 2], [2, 2], [2, 2]])
+    }
+
+    /// Both steps of llama.cpp, the model's reading and the layer's following, are cut up the same way.
+    @Test func aRangeIsTakenAtOnceOrATokenAtATime() {
+        #expect(pieces(3..<6, rows: nil) == [3..<6])
+        #expect(pieces(3..<6, rows: 1) == [3..<4, 4..<5, 5..<6])
+        #expect(pieces(2..<2, rows: 1).isEmpty)
+    }
+
+    /// The file says when it was made one token at a time; one made as before has not gained a field.
+    @Test func theFileSaysThatItWasMadeOneTokenAtATime() throws {
+        func written(_ rows: Int?) throws -> String {
+            let file = GuessFile(depth: 4, model: nil, rows: rows, texts: [])
+            return String(decoding: try JSONEncoder().encode(file), as: UTF8.self)
+        }
+        #expect(try written(1).contains("\"rows\":1"))
+        #expect(try !written(nil).contains("rows"))
     }
 
     /// `accept` lets the layer follow one token at a time, so the check of the tool against it does too.

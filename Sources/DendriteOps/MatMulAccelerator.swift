@@ -1,3 +1,4 @@
+import DendriteGGUF
 import DendriteMetal
 import Metal
 
@@ -39,7 +40,7 @@ final class MatMulAccelerator: MatMulKernel {
     func prepare(_ w: WeightMatrix, maxRows: Int) throws {
         _ = try converter()
         // One row count of each tile.
-        for rows in [1, 33, 65, 129] where rows <= maxRows { _ = try multiplier(Self.tile(rows: rows)) }
+        for rows in [1, 33, 65, 129] where rows <= maxRows { _ = try multiplier(Self.tile(rows: rows), w.type) }
         _ = try buffer(values: maxRows * w.inputs)
     }
 
@@ -49,8 +50,17 @@ final class MatMulAccelerator: MatMulKernel {
         return pipeline
     }
 
-    private func multiplier(_ tile: Tile) throws -> any MTLComputePipelineState {
-        let pipeline = try library.pipeline("matmul_accel_\(tile.rows)", constants: [:])
+    /// One pipeline for each tile and type of weights. BF16 goes in as it is, the others are unpacked.
+    private func multiplier(_ tile: Tile, _ type: TensorType) throws -> any MTLComputePipelineState {
+        let pipeline: any MTLComputePipelineState
+        switch type {
+        case .bf16:
+            pipeline = try library.pipeline("matmul_accel_bf16_\(tile.rows)", constants: [:])
+        case .f32, .q8_0, .q4_K, .q5_K, .q6_K, .iq4_XS:
+            pipeline = try library.pipeline("matmul_accel_\(tile.rows)", constants: [0: Int32(type.rawValue)])
+        default:
+            throw MatMulError.unsupportedType(type)
+        }
         try MatMulRow.check(pipeline, threads: tile.simdgroups * 32)
         return pipeline
     }
@@ -69,7 +79,7 @@ final class MatMulAccelerator: MatMulKernel {
                 output: any MTLBuffer, outputOffset: Int, rows: Int) throws {
         let convert = try converter()
         let tile = Self.tile(rows: rows)
-        let pipeline = try multiplier(tile)
+        let pipeline = try multiplier(tile, w.type)
         let values = rows * w.inputs
         let halves = try buffer(values: values)
         // On a concurrent encoder: an earlier multiply may still be reading the halves, which are reused, and the
@@ -81,17 +91,16 @@ final class MatMulAccelerator: MatMulKernel {
         e.dispatchThreads(MTLSize(width: values, height: 1, depth: 1),
                           threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         var shape = (UInt32(w.inputs), UInt32(w.outputs), UInt32(rows))
-        var type = UInt32(w.type.rawValue)
         var rowBytes = UInt32(w.rowBytes)
         e.orderAfterEarlierDispatches()
         e.setComputePipelineState(pipeline)
         e.setBytes(&shape, length: MemoryLayout.size(ofValue: shape), index: 0)
-        e.setBytes(&type, length: 4, index: 1)
         e.setBytes(&rowBytes, length: 4, index: 2)
         e.setBuffer(w.buffer, offset: w.offset, index: 3)
         e.setBuffer(halves, offset: 0, index: 4)
         e.setBuffer(output, offset: outputOffset, index: 5)
-        e.setThreadgroupMemoryLength(tile.outputs * tile.inputs * 2, index: 0)
+        // The BF16 kernel unpacks nothing and has no threadgroup memory.
+        if w.type != .bf16 { e.setThreadgroupMemoryLength(tile.outputs * tile.inputs * 2, index: 0) }
         e.dispatchThreadgroups(MTLSize(width: (rows + tile.rows - 1) / tile.rows,
                                        height: (w.outputs + tile.outputs - 1) / tile.outputs, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: tile.simdgroups * 32, height: 1, depth: 1))

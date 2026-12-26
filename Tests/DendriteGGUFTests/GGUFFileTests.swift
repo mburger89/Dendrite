@@ -125,12 +125,17 @@ private func sample() -> Builder {
     @Test func sizesOfEveryType() {
         let expected: [(TensorType, Int, Int)] = [
             (.f32, 1, 4), (.f16, 1, 2), (.q4_K, 256, 144), (.q5_K, 256, 176), (.q6_K, 256, 210), (.q8_0, 32, 34),
-            (.iq4_XS, 256, 136),
+            (.iq4_XS, 256, 136), (.bf16, 1, 2),
         ]
         for (type, elements, bytes) in expected {
             #expect(type.blockElements == elements)
             #expect(type.blockBytes == bytes)
         }
+    }
+
+    /// The number a BF16 tensor has in the file.
+    @Test func bf16IsTypeThirty() {
+        #expect(TensorType.bf16.rawValue == 30)
     }
 
     @Test func versionTwoReadsTheSame() throws {
@@ -379,6 +384,13 @@ private func sample() -> Builder {
 }
 
 private let modelPath = ProcessInfo.processInfo.environment["DENDRITE_MODEL"]
+/// The 27B IQ4_XS file, told by its size: a fault in how types or shapes are read must fail its tests, not skip them.
+/// Shapes, types and counts below are written down from it; other files are not held to them.
+private let namesThe27BIQ4File: Bool = {
+    guard let modelPath else { return false }
+    let file = URL(fileURLWithPath: modelPath).resolvingSymlinksInPath()
+    return (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == 15_309_039_200
+}()
 
 @Suite(.enabled(if: modelPath != nil, "DENDRITE_MODEL is not set"))
 struct ModelTests {
@@ -393,7 +405,8 @@ struct ModelTests {
     }
 
     /// Shapes are inputs first: the plan's "5120→6144" is [5120, 6144].
-    @Test func shapesAndTypes() throws {
+    @Test(.enabled(if: namesThe27BIQ4File, "written down from the 27B IQ4_XS file"))
+    func shapesAndTypes() throws {
         let f = try model()
         #expect(f.metadata["general.architecture"] == .string("qwen35"))
         #expect(f.metadata["qwen35.block_count"] == .int(65))
@@ -447,7 +460,7 @@ struct ModelTests {
     @Test func tensorsFillTheFileWithoutGaps() throws {
         let f = try model()
         let ordered = f.tensors.values.sorted { $0.offset < $1.offset }
-        #expect(ordered.count == 866)
+        if namesThe27BIQ4File { #expect(ordered.count == 866) }
         var next = 0
         for t in ordered {
             #expect(t.offset == next, "\(t.name)")

@@ -62,7 +62,12 @@ extension MatMulKernel {
 /// Weights times activations. This type only chooses the path.
 ///
 /// The accelerator paths take the activations as halves, which end at 65504: a larger one becomes infinity there. They
-/// do not check or clamp. The largest the model has shown is 476; `row` computes in float.
+/// do not check or clamp. The largest the 27B IQ4_XS has shown is 476, and the four new files showed no more in the
+/// layers looked at; `row` computes in float.
+///
+/// The same end would hold for weights. Packed weights are unpacked to halves: theirs are far below it. BF16 weights,
+/// which have a float's range, are not unpacked: the matrix unit takes them beside half activations as they are in the
+/// file, so a value beyond a half's range is exact and none has to be looked for or refused.
 public final class MatMul {
     /// Where this target's kernel files are.
     static var kernels: Bundle { .module }

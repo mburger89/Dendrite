@@ -1,6 +1,6 @@
 import Foundation
 
-/// The judging of our guesses against llama.cpp's (Tests/Fixtures/reference/guesses.json). Nothing here touches the GPU or
+/// The judging of our guesses against llama.cpp's (a reference folder's guesses.json and guesses.1.json). Nothing here touches the GPU or
 /// the model.
 
 /// llama.cpp's chains of one text; `guesses[i]` starts at `positions[i]`, and `second`, `best` and `gap` go with it.
@@ -11,8 +11,17 @@ struct GuessReferenceText: Codable {
     let best, gap: [[Double]]
 }
 
+/// Which model file guessed, as the reference tool records it.
+struct GuessModel: Codable, Equatable {
+    let bytes: Int
+    let fileType: String
+}
+
 struct GuessReference: Codable {
     let depth: Int
+    /// 1 when llama.cpp read the text, and its layer followed it, one token at a time.
+    var rows: Int?
+    var model: GuessModel?
     let texts: [GuessReferenceText]
 
     /// Refuses a file whose lists do not fit each other, so that judging need not look again.
@@ -141,4 +150,54 @@ func judgeGuesses(_ ours: [OurGuess], against reference: GuessReference) throws 
     let far = all.differences.filter { !$0.isNearTie }.count
     if far > 0 { failures.append("\(far) differences that are not near ties") }
     return GuessJudgement(texts: texts, all: all, failures: failures)
+}
+
+/// Which of a folder's two files of llama.cpp's guesses decides. `guesses.1.json`, llama.cpp reading one token at a
+/// time, is its exact reading and decides where a folder has one; `guesses.json` is then judged beside it and only
+/// reported, so a fault of that file is a line at the end. Without a `guesses.1.json`, `guesses.json` decides.
+struct GuessFiles {
+    let deciding: GuessReference
+    private let reported: Result<GuessReference, any Error>?
+    private let hasSingle: Bool
+    var decidingName: String { hasSingle ? "guesses.1.json" : "guesses.json" }
+
+    init(many: Result<GuessReference, any Error>?, single: Result<GuessReference, any Error>?) throws {
+        hasSingle = single != nil
+        guard let single else {
+            guard let many else { throw ProofFailure("no guesses.json") }
+            deciding = try many.get()
+            guard deciding.rows == nil else {
+                throw ProofFailure("guesses.json was made one token at a time: that file is guesses.1.json")
+            }
+            reported = nil
+            return
+        }
+        deciding = try single.get()
+        guard deciding.rows == 1 else { throw ProofFailure("guesses.1.json was not made one token at a time") }
+        // The other file is only there to hold this one to, if it is a sound one itself.
+        if case .success(let other)? = many, other.rows == nil {
+            guard deciding.depth == other.depth else {
+                throw ProofFailure("guesses.1.json: its depth is not that of guesses.json")
+            }
+            guard deciding.model == other.model else {
+                throw ProofFailure("guesses.1.json and guesses.json were made by different model files")
+            }
+        }
+        reported = many ?? .failure(ProofFailure("there is none"))
+    }
+
+    func judge(_ ours: [OurGuess]) throws -> (lines: [String], passed: Bool) {
+        let first = try judgeGuesses(ours, against: deciding)
+        guard hasSingle, let reported else { return (first.lines, first.passed) }
+        let lines = ["against guesses.1.json, llama.cpp reading one token at a time (this decides):"] + first.lines
+        do {
+            let other = try reported.get()
+            guard other.rows == nil else { throw ProofFailure("it was made one token at a time") }
+            let second = try judgeGuesses(ours, against: other)
+            return (lines + ["against guesses.json, llama.cpp reading many tokens at once (reported only):"] + second.lines,
+                    first.passed)
+        } catch {
+            return (lines + ["guesses.json not judged: \(error)"], first.passed)
+        }
+    }
 }

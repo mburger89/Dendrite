@@ -18,7 +18,8 @@ public final class KernelLibrary {
     /// Joins the named files of the bundle's `Kernels` folder into one text, in order, so that a file of shared
     /// declarations can come first. Kernels that use tensors need `.version4_0`.
     public convenience init(gpu: GPU, sources: [String], bundle: Bundle,
-                            languageVersion: MTLLanguageVersion = .version3_1) throws(GPUError) {
+                            languageVersion: MTLLanguageVersion = .version3_1,
+                            macros: [String: Int] = [:]) throws(GPUError) {
         var text = ""
         for name in sources {
             guard let url = bundle.url(forResource: name, withExtension: nil, subdirectory: "Kernels"),
@@ -27,12 +28,16 @@ public final class KernelLibrary {
             }
             text += source + "\n"
         }
-        try self.init(gpu: gpu, text: text, languageVersion: languageVersion)
+        try self.init(gpu: gpu, text: text, languageVersion: languageVersion, macros: macros)
     }
 
-    public init(gpu: GPU, text: String, languageVersion: MTLLanguageVersion = .version3_1) throws(GPUError) {
+    /// `macros` are preprocessor definitions, for sizes that the compiler has to see as constants. A library holds
+    /// the pipelines compiled with its own, so two sizes never share one.
+    public init(gpu: GPU, text: String, languageVersion: MTLLanguageVersion = .version3_1,
+                macros: [String: Int] = [:]) throws(GPUError) {
         let options = MTLCompileOptions()
         options.languageVersion = languageVersion
+        if !macros.isEmpty { options.preprocessorMacros = macros.mapValues { NSNumber(value: $0) } }
         do {
             library = try gpu.device.makeLibrary(source: text, options: options)
         } catch {

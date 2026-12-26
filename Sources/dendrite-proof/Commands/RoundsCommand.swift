@@ -11,13 +11,14 @@ extension QwenModel: ReplayedModel {}
 enum Rounds: ProofCommand {
     static let name = "rounds"
     static let usage = """
-        rounds [--prompts 0,1,... (default: all)] [--limit 200] [--seed 1] [--head quick|full]
+        rounds [--prompts 0,1,... (default: all)] [--limit 200] [--seed 1] [--head quick|full] [--guesses N]
               [--model PATH (default: $DENDRITE_MODEL)]
           Writes each prompt's reply without and with guessing, greedy and sampled. Fails unless the two are equal, or
           first differ at a near tie; also for a reply without a single guess, for a run without a right one, and when no
-          reply to the short prompts ends by itself.
+          reply to the short prompts ends by itself. The planner drafts by what rounds cost, so only a fixed count
+          (--guesses) gives shares of kept guesses that two heads can be compared by.
         """
-    static let valueOptions: Set<String> = ["--model", "--prompts", "--limit", "--seed", "--head"]
+    static let valueOptions: Set<String> = ["--model", "--prompts", "--limit", "--seed", "--head", "--guesses"]
     static let flags: Set<String> = []
 
     /// Room for the longest prompt and its reply.
@@ -32,6 +33,11 @@ enum Rounds: ProofCommand {
             throw ProofFailure("--limit takes 1 to 1000")
         }
         guard let seed = UInt64(try option("seed", in: arguments) ?? "1") else { throw ProofFailure("--seed takes a number") }
+        var guessing = Guessing.planned
+        if let text = try option("guesses", in: arguments) {
+            guard let count = Int(text), (1...7).contains(count) else { throw ProofFailure("--guesses takes 1 to 7") }
+            guessing = .fixed(count)
+        }
         // The long ones first, then the two short ones, which only this command asks.
         let all = ReplyPrompt.all.map { (kind: $0.kind, chat: $0.chat, thinking: $0.thinking, short: false) }
             + shortPrompts.map { (kind: $0.kind, chat: $0.chat, thinking: false, short: true) }
@@ -41,8 +47,10 @@ enum Rounds: ProofCommand {
         let tokenizer = try Tokenizer(file: file)
         // One model for both: a plain reply is one whose writer makes no guesses.
         let model = try QwenModel(gpu: GPU(), file: file, contextTokens: contextTokens, guessing: head)
+        // The head asked for may not be what the model can use, and the figures are of the one it uses.
+        print("guesses scored with the \(model.guessingHead == .quick ? "quick" : "full") head")
         let plainWriter = try TextGenerator(model: model, tokenizer: tokenizer, guessing: .off)
-        let guessingWriter = try TextGenerator(model: model, tokenizer: tokenizer)
+        let guessingWriter = try TextGenerator(model: model, tokenizer: tokenizer, guessing: guessing)
 
         var replies: [ReplyResult] = []
         var equal = 0, nearTies = 0

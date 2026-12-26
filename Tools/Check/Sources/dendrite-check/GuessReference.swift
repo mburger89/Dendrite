@@ -23,6 +23,13 @@ protocol DraftingLayer {
     func forget(from position: Int) throws
 }
 
+/// `range` in the pieces llama.cpp is given: whole, or `rows` tokens at a time.
+func pieces(_ range: Range<Int>, rows: Int?) -> [Range<Int>] {
+    guard !range.isEmpty else { return [] }
+    let size = rows ?? range.count
+    return stride(from: range.lowerBound, to: range.upperBound, by: size).map { $0..<min($0 + size, range.upperBound) }
+}
+
 /// 0, 1, every 8th position from 8 on, and the last: the ends of the text, where the cache holds nothing or all of it.
 func guessPositions(_ count: Int) -> [Int] {
     Set([0, 1, count - 1] + stride(from: 8, to: count, by: 8)).filter { (0..<count).contains($0) }.sorted()
@@ -39,6 +46,11 @@ struct GuessFileText: Codable {
 
 struct GuessFile: Codable {
     var depth: Int
+    /// The file that guessed; nil in a file written before this was recorded.
+    var model: ModelInfo?
+    /// How many tokens llama.cpp took at once, in reading the text and in the layer's following of it: 1, or nil for the
+    /// whole text to a decode. Said in the file, because many at once changes its scores for some weight formats.
+    var rows: Int?
     var texts: [GuessFileText]
 }
 
@@ -91,6 +103,7 @@ private struct LlamaLayer: DraftingLayer {
     let tokens: [Int32]
     /// The model's state after each token.
     let states: [[Float]]
+    let rows: Int?
 
     /// There is no state before the first token.
     private func before(_ position: Int) -> [Float] {
@@ -98,19 +111,22 @@ private struct LlamaLayer: DraftingLayer {
     }
 
     func follow(_ range: Range<Int>) throws {
-        try model.draft(Array(tokens[range]), states: range.map(before), at: range.lowerBound, scores: false)
+        for piece in pieces(range, rows: rows) {
+            try model.draft(Array(tokens[piece]), states: piece.map(before), at: piece.lowerBound, scores: false)
+        }
     }
 
     func guess(_ token: Int, state: [Float]?, at position: Int) throws -> LayerGuess {
         try model.draft([llama_token(token)], states: [state ?? before(position)], at: position)
-        let scores = UnsafeBufferPointer(start: try model.logits(model.drafter, row: 0), count: model.vocabSize)
+        let drafter = try model.drafter()
+        let scores = UnsafeBufferPointer(start: try model.logits(drafter, row: 0), count: model.vocabSize)
         let best = try bestTokens(scores, count: 2)
-        let own = try require(llama_get_embeddings_nextn_ith(model.drafter, 0), "no state from the MTP layer")
+        let own = try require(llama_get_embeddings_nextn_ith(drafter, 0), "no state from the MTP layer")
         return LayerGuess(best: best, state: Array(UnsafeBufferPointer(start: own, count: model.width)))
     }
 
     func forget(from position: Int) throws {
-        guard llama_memory_seq_rm(llama_get_memory(model.drafter), 0, llama_pos(position), -1) else {
+        guard llama_memory_seq_rm(llama_get_memory(try model.drafter()), 0, llama_pos(position), -1) else {
             throw CheckError("could not roll back MTP")
         }
     }
@@ -118,18 +134,25 @@ private struct LlamaLayer: DraftingLayer {
 
 /// Writes the guesses of the four texts whose token ids are in `directory`, and prints how far the first text's first
 /// guesses agree with those of the layer driven one token at a time.
-func guesses(modelPath: String, directory: URL, out: URL) throws {
+func guesses(modelPath: String, directory: URL, out: URL, rows: Int? = nil) throws {
     // Before the model, which takes long to load.
-    let tokens = try JSONDecoder().decode(TokensFile.self, from: Data(contentsOf: directory.appendingPathComponent("tokens.json")))
+    let tokens = try JSONDecoder().decode(TokensFile.self, from: Data(contentsOf: fixtureInput("tokens.json", in: directory)))
     let texts = try textNames.map { name in (name, try require(tokens.texts[name], "no tokens for \(name)")) }
+    let shape = try ModelShape(path: modelPath)
+    let info = try modelInfo(path: modelPath, shape: shape)
+    try requireRightModel(writingIn: out.deletingLastPathComponent(), info, shortName: shape.shortName, replacing: out)
     // Read as `accept` reads its prompts.
-    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true)
+    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true, guessing: true)
     func layer(_ text: [Int32]) throws -> LlamaLayer {
         model.clear()
-        try watched("a decode", limit: 60) { try model.decode(text, at: 0, allLogits: true) }
-        return LlamaLayer(model: model, tokens: text, states: try text.indices.map { try model.hiddenState(row: $0) })
+        var states: [[Float]] = []
+        for piece in pieces(text.indices, rows: rows) {
+            try watched("a decode", limit: 60) { try model.decode(Array(text[piece]), at: piece.lowerBound, allLogits: true) }
+            states += try (0..<piece.count).map { try model.hiddenState(row: $0) }
+        }
+        return LlamaLayer(model: model, tokens: text, states: states, rows: rows)
     }
-    var file = GuessFile(depth: referenceDepth, texts: [])
+    var file = GuessFile(depth: referenceDepth, model: info, rows: rows, texts: [])
     for (name, text) in texts {
         let drafting = try layer(text)
         file.texts.append(try watched("the guesses", limit: 120) {

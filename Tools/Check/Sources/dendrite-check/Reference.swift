@@ -220,6 +220,9 @@ func cutText(_ name: String, _ text: String, to count: Int, tokenize: (String) t
 /// of the greedy prompts. With `long` it does that for the long text alone, cut to so many tokens. Reads the vocabulary
 /// only.
 func referenceTokens(modelPath: String, directory: URL, long: Int? = nil) throws {
+    // The texts and their ids of a folder are shared by those beside it, so another model may not rewrite them either.
+    let shape = try ModelShape(path: modelPath)
+    try requireRightModel(writingIn: directory, modelInfo(path: modelPath, shape: shape), shortName: shape.shortName)
     llama_log_set({ _, _, _ in }, nil)
     llama_backend_init()
     defer { llama_backend_free() }
@@ -248,7 +251,7 @@ func referenceTokens(modelPath: String, directory: URL, long: Int? = nil) throws
         texts[name] = result.tokens
     }
     var prompts: [String: [Int32]] = [:]
-    let asked = long == nil ? try read([GreedyPrompt].self, from: directory.appendingPathComponent("prompts.json")) : []
+    let asked = long == nil ? try read([GreedyPrompt].self, from: fixtureInput("prompts.json", in: directory)) : []
     for prompt in asked {
         let chat = Prompt(kind: prompt.name, system: nil, user: prompt.user).chat
         prompts[prompt.name] = try tokenize(chat, special: true)
@@ -274,16 +277,43 @@ private func readThrough(_ model: FullModel, _ tokens: [Int32], perDecode: Int,
     }
 }
 
-private func modelInfo(_ model: FullModel, path: String) throws -> ModelInfo {
-    func value(_ key: String) throws -> String {
-        var buffer = [CChar](repeating: 0, count: 512)
-        guard llama_model_meta_val_str(model.model, key, &buffer, buffer.count) >= 0 else { throw CheckError("the model has no \(key)") }
-        return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-    }
+/// Read from the header alone, so that a wrong file is refused before it is loaded.
+func modelInfo(path: String, shape: ModelShape) throws -> ModelInfo {
     // The path may be a link, whose own size says nothing.
     let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
     let bytes = try require(file.resourceValues(forKeys: [.fileSizeKey]).fileSize, "no size for the model file")
-    return try ModelInfo(bytes: bytes, fileType: value("general.file_type"))
+    return ModelInfo(bytes: bytes, fileType: String(shape.fileType))
+}
+
+/// Which model wrote a file: `how.model` in a reading or the greedy texts, `model` in the guesses; nil for any other file.
+private func writer(of url: URL) -> ModelInfo? {
+    struct Named: Decodable {
+        struct How: Decodable { var model: ModelInfo? }
+        var how: How?
+        var model: ModelInfo?
+    }
+    guard let named = try? read(Named.self, from: url) else { return nil }
+    return named.how?.model ?? named.model
+}
+
+/// Refuses to write answers where another model's are: into a folder named for another file, beside its answers, or over
+/// `replacing`. Without this, one slip in a command line would put a model's answers in the place of another's.
+func requireRightModel(writingIn folder: URL, _ model: ModelInfo, shortName: String, replacing: URL? = nil) throws {
+    let folder = folder.standardizedFileURL
+    // `reference` itself is the 27B IQ4_XS's. A folder named after none of the files (`reference-long`, scratch) is anyone's.
+    let named = folder.lastPathComponent
+    let owner = named == "reference" ? "27b-iq4"
+        : ModelShape.shortNames.first { named == "reference-\($0)" }
+    if let owner, owner != shortName {
+        throw CheckError("the folder \(named) holds the answers of \(owner), and this model is \(shortName)")
+    }
+    let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+    for url in files.filter({ $0.pathExtension == "json" }) + (replacing.map { [$0] } ?? []) {
+        if let other = writer(of: url), other != model {
+            throw CheckError("\(url.lastPathComponent) holds another model's answers (\(other.bytes) bytes, file type "
+                + "\(other.fileType)); this model has \(model.bytes) bytes, file type \(model.fileType)")
+        }
+    }
 }
 
 private func how(_ model: FullModel, _ info: ModelInfo, perDecode: Int) -> How {
@@ -337,11 +367,13 @@ func reference(modelPath: String, directory: URL, parts: [String], texts list: S
     // Before the model, which takes long to load.
     let parts = try parseParts(parts)
     let names = try parseTexts(list)
-    let tokens = try read(TokensFile.self, from: directory.appendingPathComponent("tokens.json"))
+    let tokens = try read(TokensFile.self, from: fixtureInput("tokens.json", in: directory))
     let prompts = parts.contains(.greedy)
-        ? try read([GreedyPrompt].self, from: directory.appendingPathComponent("prompts.json")) : []
+        ? try read([GreedyPrompt].self, from: fixtureInput("prompts.json", in: directory)) : []
+    let shape = try ModelShape(path: modelPath)
+    let info = try modelInfo(path: modelPath, shape: shape)
+    try requireRightModel(writingIn: directory, info, shortName: shape.shortName)
     let model = try FullModel(path: modelPath, microBatch: UInt32(batchSize), hostStates: false)
-    let info = try modelInfo(model, path: modelPath)
     for part in parts {
         switch part {
         case .greedy:

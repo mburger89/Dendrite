@@ -2,15 +2,22 @@ import Foundation
 import llama
 
 /// Which of llama.cpp's graph tensors are saved, and under which name (CAPTURES.md).
-enum CaptureNames {
-    static func target(_ name: String) -> String? { targetNames[name] }
-    static func drafter(_ name: String) -> String? { drafterNames[name] }
+struct CaptureNames {
+    private let targetNames, drafterNames: [String: String]
+
+    init(_ shape: ModelShape) {
+        targetNames = Self.trunk(last: shape.layers - 1)
+        drafterNames = shape.guessingLayer.map(Self.guessing) ?? [:]
+    }
+
+    func target(_ name: String) -> String? { targetNames[name] }
+    func drafter(_ name: String) -> String? { drafterNames[name] }
 
     private static let end: [(String, String)] = [
         ("ffn_gate", "ffn_gate"), ("ffn_up", "ffn_up"), ("ffn_swiglu", "ffn_swiglu"),
     ]
 
-    private static let targetNames: [String: String] = {
+    private static func trunk(last: Int) -> [String: String] {
         var names = [
             "model.input_embed": "0.input", "l_out-2": "3.input",
             "attn_norm-0": "0.attn_norm", "linear_attn_qkv_mixed-0": "0.qkv", "z-0": "0.z", "beta-0": "0.beta_raw",
@@ -22,7 +29,7 @@ enum CaptureNames {
             "attn_norm-3": "3.attn_norm", "Qcur_full-3": "3.qg", "gate_reshaped-3": "3.gate", "Qcur_normed-3": "3.q_norm",
             "Kcur_normed-3": "3.k_norm", "Qcur-3": "3.q", "Kcur-3": "3.k", "Vcur-3": "3.v", "attn_pregate-3": "3.attn_pregate",
             "attn_gated-3": "3.gated", "attn_output-3": "3.attn_out",
-            "l_out-63": "output.input", "result_norm": "output.norm",
+            "l_out-\(last)": "output.input", "result_norm": "output.norm",
         ]
         for layer in [0, 3] {
             names["attn_residual-\(layer)"] = "\(layer).attn_residual"
@@ -32,25 +39,27 @@ enum CaptureNames {
             names["l_out-\(layer)"] = "\(layer).output"
         }
         return names
-    }()
+    }
 
-    private static let drafterNames: [String: String] = {
-        var names = [
-            "mtp_tok_embd-64": "64.tok_embd", "mtp_hnorm-64": "64.hnorm", "mtp_enorm-64": "64.enorm",
-            "mtp_eh_proj-64": "64.input", "mtp_attn_norm-64": "64.attn_norm", "mtp_Qcur_full-64": "64.qg",
-            "mtp_gate-64": "64.gate", "mtp_Qcur_normed-64": "64.q_norm", "mtp_Kcur_normed-64": "64.k_norm",
-            "mtp_Vcur-64": "64.v", "mtp_attn_pregate-64": "64.attn_pregate", "mtp_attn_out-64": "64.attn_out",
-            "mtp_attn_residual-64": "64.attn_residual", "mtp_attn_post_norm-64": "64.post_norm",
-            "mtp_ffn_out-64": "64.ffn_out", "mtp_post_ffn-64": "64.output", "h_nextn": "64.head_norm",
+    private static func guessing(_ i: Int) -> [String: String] {
+        let own = [
+            "tok_embd": "tok_embd", "hnorm": "hnorm", "enorm": "enorm", "eh_proj": "input", "attn_norm": "attn_norm",
+            "Qcur_full": "qg", "gate": "gate", "Qcur_normed": "q_norm", "Kcur_normed": "k_norm", "Vcur": "v",
+            "attn_pregate": "attn_pregate", "attn_out": "attn_out", "attn_residual": "attn_residual",
+            "attn_post_norm": "post_norm", "ffn_out": "ffn_out", "post_ffn": "output",
         ]
-        for (from, to) in end { names["\(from)-64"] = "64.\(to)" }
+        var names = ["h_nextn": "\(i).head_norm"]
+        for (from, to) in own { names["mtp_\(from)-\(i)"] = "\(i).\(to)" }
+        for (from, to) in end { names["\(from)-\(i)"] = "\(i).\(to)" }
         return names
-    }()
+    }
 }
 
 /// Receives ggml's per-node callback and writes the wanted tensors of one case.
 final class Recorder {
     let isDrafter: Bool
+    let shape: ModelShape
+    private let names: CaptureNames
     var active = false
     var directory = URL(fileURLWithPath: "/")
     var index = CaseIndex(case: "", rows: 0, depth: 0, tokens: [], positions: [], logitRows: [], tensors: [:])
@@ -58,7 +67,11 @@ final class Recorder {
     /// Every node seen while recording, one line each, to check the rebuilt graphs against.
     var trace: [String] = []
 
-    init(isDrafter: Bool) { self.isDrafter = isDrafter }
+    init(isDrafter: Bool, shape: ModelShape) {
+        self.isDrafter = isDrafter
+        self.shape = shape
+        names = CaptureNames(shape)
+    }
 
     func begin(_ directory: URL, _ index: CaseIndex) {
         self.directory = directory
@@ -85,22 +98,24 @@ final class Recorder {
     private func captures(_ t: Tensor) -> [(String, () throws -> ([Int], [Float]))] {
         var result: [(String, () throws -> ([Int], [Float]))] = []
         let name = t.name
-        if let file = isDrafter ? CaptureNames.drafter(name) : CaptureNames.target(name) {
-            result.append((file, { try (self.shape(file, t), floats(t)) }))
+        if let file = isDrafter ? names.drafter(name) : names.target(name) {
+            result.append((file, { try (self.dimensions(file, t), floats(t)) }))
         }
         // llama.cpp leaves these unnamed in the MTP graph.
-        if isDrafter, t.op == GGML_OP_ROPE, let input = t.src(0)?.name {
-            if input == "mtp_Qcur_normed-64" { result.append(("64.q", { try (self.shape("64.q", t), floats(t)) })) }
-            if input == "mtp_Kcur_normed-64" { result.append(("64.k", { try (self.shape("64.k", t), floats(t)) })) }
+        let guessing = shape.guessingLayer
+        if isDrafter, let i = guessing, t.op == GGML_OP_ROPE, let input = t.src(0)?.name {
+            for part in ["q", "k"] where input == "mtp_\(part.uppercased())cur_normed-\(i)" {
+                result.append(("\(i).\(part)", { try (self.dimensions("\(i).\(part)", t), floats(t)) }))
+            }
         }
-        if isDrafter, t.op == GGML_OP_MUL, t.src(0)?.name == "mtp_attn_pregate-64" {
-            result.append(("64.gated", { try (self.shape("64.gated", t), floats(t)) }))
+        if isDrafter, let i = guessing, t.op == GGML_OP_MUL, t.src(0)?.name == "mtp_attn_pregate-\(i)" {
+            result.append(("\(i).gated", { try (self.dimensions("\(i).gated", t), floats(t)) }))
         }
         // What attention reads of the cache: the cells stored before this step.
         if t.op == GGML_OP_FLASH_ATTN_EXT, index.depth > 0, let k = t.src(1), let v = t.src(2),
            let cache = k.pointee.view_src?.name {
             // The whole name: "cache_k_l3" also starts the names of layers 31, 35 and 39.
-            for layer in [3, 64] where cache == "cache_k_l\(layer)" {
+            for layer in [3] + (guessing.map { [$0] } ?? []) where cache == "cache_k_l\(layer)" {
                 result.append(("\(layer).state_k", { try self.stored(k) }))
                 result.append(("\(layer).state_v", { try self.stored(v) }))
             }
@@ -133,10 +148,10 @@ final class Recorder {
 
     /// The state part of the delta-net node's result, which follows its output rows.
     private func stateOut(_ t: Tensor) throws -> ([Int], [Float]) {
-        let size = 128 * 128 * 48
+        let size = 128 * 128 * shape.valueHeads
         var out = [Float](repeating: 0, count: size)
-        out.withUnsafeMutableBytes { ggml_backend_tensor_get(t, $0.baseAddress, 128 * 48 * index.rows * 4, $0.count) }
-        return ([48, 128, 128], out)
+        out.withUnsafeMutableBytes { ggml_backend_tensor_get(t, $0.baseAddress, shape.valueWidth * index.rows * 4, $0.count) }
+        return ([shape.valueHeads, 128, 128], out)
     }
 
     private func pending(_ t: Tensor, _ count: Tensor, _ file: String) throws -> ([Int], [Float]) {
@@ -145,23 +160,23 @@ final class Recorder {
         let n = Int(rep), all = try floats(t)
         let rowWidth = t.ne[0] * t.ne[1]
         if file == "0.pend_gb" {
-            // [1, 48, 2·slots]: the decays of the slots, then their betas.
+            // [1, value heads, 2·slots]: the decays of the slots, then their betas.
             let slots = t.ne[2] / 2
-            return ([2, n, 48], Array(all[0..<n * rowWidth]) + Array(all[slots * rowWidth..<(slots + n) * rowWidth]))
+            return ([2, n, shape.valueHeads], Array(all[0..<n * rowWidth]) + Array(all[slots * rowWidth..<(slots + n) * rowWidth]))
         }
         return ([n, t.ne[1], t.ne[0]], Array(all[0..<n * rowWidth]))
     }
 
-    private func shape(_ file: String, _ t: Tensor) -> [Int] {
-        let rows = index.rows
+    private func dimensions(_ file: String, _ t: Tensor) -> [Int] {
+        let rows = index.rows, values = shape.valueHeads, heads = shape.queryHeads
         let suffix = String(file.split(separator: ".").last ?? "")
         switch suffix {
-        case "conv_input": return [10240, t.ne[0]]
-        case "state_recurrent": return [48, 128, 128]
-        case "q", "q_norm": return file.hasPrefix("0.") ? [rows, 16, 128] : [rows, 24, 256]
+        case "conv_input": return [shape.channels, t.ne[0]]
+        case "state_recurrent": return [values, 128, 128]
+        case "q", "q_norm": return file.hasPrefix("0.") ? [rows, 16, 128] : [rows, heads, 256]
         case "k", "k_norm": return file.hasPrefix("0.") ? [rows, 16, 128] : [rows, 4, 256]
-        case "v": return file.hasPrefix("0.") ? [rows, 48, 128] : [rows, 4, 256]
-        case "gdn_out": return [rows, 48, 128]
+        case "v": return file.hasPrefix("0.") ? [rows, values, 128] : [rows, 4, 256]
+        case "gdn_out": return [rows, values, 128]
         default:
             if file == "hist" { return [t.ne[1], t.ne[0]] }
             return [rows, t.ne.reduce(1, *) / max(rows, 1)]
@@ -172,8 +187,8 @@ final class Recorder {
         guard active, failure == nil else { return }
         do {
             for (file, read) in captures(t) {
-                let (shape, values) = try read()
-                try write(file, shape, values)
+                let (dimensions, values) = try read()
+                try write(file, dimensions, values)
             }
         } catch {
             failure = error
@@ -197,15 +212,17 @@ final class Recorder {
             let history = try captured.values("hist")
             // The committed window starts after the pending columns that are replayed.
             let replayed = index.tensors["0.pend_k"]?.shape.first ?? 0
-            try write("0.state_conv", [3, 10240], Array(history[replayed * 10240..<(replayed + 3) * 10240]))
+            let channels = shape.channels
+            try write("0.state_conv", [3, channels], Array(history[replayed * channels..<(replayed + 3) * channels]))
             try FileManager.default.removeItem(at: directory.appendingPathComponent("hist.f32"))
             index.tensors["hist"] = nil
         }
         for (from, to) in [("0.pend_gb", ["0.pend_decay", "0.pend_beta"])] where index.tensors[from] != nil {
             let n = index.tensors[from]!.shape[1]
             let values = try CapturedCase.raw(directory, index).values(from)
-            try write(to[0], [n, 48], Array(values[0..<n * 48]))
-            try write(to[1], [n, 48], Array(values[n * 48..<2 * n * 48]))
+            let heads = shape.valueHeads
+            try write(to[0], [n, heads], Array(values[0..<n * heads]))
+            try write(to[1], [n, heads], Array(values[n * heads..<2 * n * heads]))
             try FileManager.default.removeItem(at: directory.appendingPathComponent("\(from).f32"))
             index.tensors[from] = nil
         }
@@ -215,7 +232,7 @@ final class Recorder {
     }
 }
 
-private let onNode: @convention(c) (UnsafeMutablePointer<ggml_tensor>?, Bool, UnsafeMutableRawPointer?) -> Bool = { t, ask, data in
+let onNode: @convention(c) (UnsafeMutablePointer<ggml_tensor>?, Bool, UnsafeMutableRawPointer?) -> Bool = { t, ask, data in
     guard let t, let data else { return !ask }
     let recorder = Unmanaged<Recorder>.fromOpaque(data).takeUnretainedValue()
     if ask { return recorder.wants(t) }
@@ -225,10 +242,12 @@ private let onNode: @convention(c) (UnsafeMutablePointer<ggml_tensor>?, Bool, Un
 
 /// The four steps of CAPTURES.md.
 func capture(modelPath: String, out: URL) throws {
-    let target = Recorder(isDrafter: false), drafter = Recorder(isDrafter: true)
+    let shape = try ModelShape(path: modelPath)
+    let target = Recorder(isDrafter: false, shape: shape), drafter = Recorder(isDrafter: true, shape: shape)
     let model = try FullModel(path: modelPath, microBatch: 512, hostStates: true, callback: onNode,
                               targetData: Unmanaged.passUnretained(target).toOpaque(),
                               drafterData: Unmanaged.passUnretained(drafter).toOpaque())
+    let guessing = shape.guessingLayer
     let tokens = try model.tokenize(captureText)
     guard tokens.count >= 522 else { throw CheckError("the text has only \(tokens.count) tokens") }
 
@@ -238,9 +257,11 @@ func capture(modelPath: String, out: URL) throws {
 
     func step(_ range: Range<Int>) throws {
         try model.decode(Array(tokens[range]), at: range.lowerBound, allLogits: true)
+        guard guessing != nil else { return }
         for (i, position) in range.enumerated() { states[position] = try model.hiddenState(row: i) }
     }
     func follow(_ range: Range<Int>) throws {
+        guard guessing != nil else { return }
         try model.draft(Array(tokens[range]), states: range.map { $0 == 0 ? zeros : states[$0 - 1]! }, at: range.lowerBound)
     }
 
@@ -271,23 +292,28 @@ func capture(modelPath: String, out: URL) throws {
         try writeScores(model, model.target, "output", rows: rows, logitRows: logitRows, into: target)
         try target.trace.joined(separator: "\n").write(to: out.appendingPathComponent("\(item.name)-model.graph.txt"), atomically: true, encoding: .utf8)
         try target.end()
+        var count = target.index.tensors.count
 
-        drafter.begin(directory, target.index)
-        try follow(item.step)
-        drafter.active = false
-        let h = item.step.map { $0 == 0 ? zeros : states[$0 - 1]! }.flatMap { $0 }
-        try drafter.write("64.h", [rows, model.width], h)
-        try writeScores(model, model.drafter, "64", rows: rows, logitRows: logitRows, into: drafter)
-        try drafter.trace.joined(separator: "\n").write(to: out.appendingPathComponent("\(item.name)-mtp.graph.txt"), atomically: true, encoding: .utf8)
-        try drafter.end()
+        if let guessing {
+            drafter.begin(directory, target.index)
+            try follow(item.step)
+            drafter.active = false
+            let h = item.step.map { $0 == 0 ? zeros : states[$0 - 1]! }.flatMap { $0 }
+            try drafter.write("\(guessing).h", [rows, model.width], h)
+            try writeScores(model, try model.drafter(), "\(guessing)", rows: rows, logitRows: logitRows, into: drafter)
+            try drafter.trace.joined(separator: "\n").write(to: out.appendingPathComponent("\(item.name)-mtp.graph.txt"), atomically: true, encoding: .utf8)
+            try drafter.end()
+            count = drafter.index.tensors.count
+        }
         let before = ["c512", "c5"].prefix(item.before.count)
-        try checkState(CapturedCase(directory), after: try before.map { try CapturedCase(out.appendingPathComponent($0)) })
-        print("\(item.name): \(rows) rows at depth \(item.step.lowerBound), \(drafter.index.tensors.count) tensors")
+        try checkState(CapturedCase(directory), after: try before.map { try CapturedCase(out.appendingPathComponent($0)) },
+                       guessingLayer: guessing)
+        print("\(item.name): \(rows) rows at depth \(item.step.lowerBound), \(count) tensors")
     }
 }
 
 /// `<prefix>.logits` for the chosen rows and `<prefix>.top` for every row.
-private func writeScores(_ model: FullModel, _ context: OpaquePointer, _ prefix: String, rows: Int, logitRows: [Int],
+func writeScores(_ model: FullModel, _ context: OpaquePointer, _ prefix: String, rows: Int, logitRows: [Int],
                          into recorder: Recorder) throws {
     var top = [Float](), kept = [Float]()
     for row in 0..<rows {

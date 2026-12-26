@@ -4,6 +4,7 @@ import Metal
 import Testing
 import DendriteGGUF
 import DendriteMetal
+import DendriteTestSupport
 @testable import DendriteQwen
 
 private let environment = ProcessInfo.processInfo.environment
@@ -25,6 +26,7 @@ private struct Case {
 
     init(_ name: String) throws {
         folder = URL(filePath: environment["DENDRITE_CAPTURES"] ?? "").appending(path: name)
+        try requireFittingCaptures(folder)
         index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: folder.appending(path: "index.json")))
     }
 
@@ -40,18 +42,18 @@ private func relativeError(_ ours: [Float], _ reference: [Float]) -> Float {
     return (difference / max(vDSP.sumOfSquares(reference), .leastNormalMagnitude)).squareRoot()
 }
 
-/// The whole 27B against llama.cpp's captures (Tools/Check/CAPTURES.md): the embedding, layers 0, 3 and 63, the scores
-/// and the best token, read from empty as the captures were. Nothing of layer 31 was captured. It needs the memory for
+/// The whole model against llama.cpp's captures (Tools/Check/CAPTURES.md): the embedding, layers 0, 3 and the last, the
+/// scores and the best token, read from empty as the captures were. Nothing of a layer in the middle was captured. It needs the memory for
 /// the whole model: set DENDRITE_WHOLE_MODEL=1, and only when there is room.
 @Suite(.enabled(if: haveCaptures), .serialized) struct RealModelTests {
     /// What the test's layers are compared with: (the rows after this layer, the captured name, the relative error
     /// allowed). The embedding is a table read and has to be exact. Layers 0 and 3 are held to the plan's 1e-3
-    /// (measured at most 8.9e-4). After 63 layers the differences to llama.cpp's arithmetic have added up
+    /// (on the 27B IQ4_XS file measured at most 8.9e-4). After its 63 layers the differences to llama.cpp's arithmetic have added up
     /// (measured 1.9e-3 there and 1.5e-3 in the scores), hence 3e-3: whether that is good enough is decided by the
     /// acceptance test of the whole model's answers (Task 3 of the plan), not here.
-    private static let layers: [(Int, String, Float)] = [
-        (-1, "0.input", 0), (0, "0.output", 1e-3), (3, "3.output", 1e-3), (63, "output.input", 3e-3),
-    ]
+    private static func compared(layers: Int) -> [(Int, String, Float)] {
+        [(-1, "0.input", 0), (0, "0.output", 1e-3), (3, "3.output", 1e-3), (layers - 1, "output.input", 3e-3)]
+    }
     private static let scoreLimit: Float = 3e-3
 
     @Test func wholeModelMatchesTheCaptures() throws {
@@ -61,7 +63,8 @@ private func relativeError(_ ours: [Float], _ reference: [Float]) -> Float {
         let model = try QwenModel(gpu: gpu, file: file, contextTokens: 600)
         print("loaded in \(Date().timeIntervalSince(opened)) s, \(model.configuration)")
         let width = model.configuration.width, vocabulary = model.configuration.vocabulary
-        for (layer, _, _) in Self.layers { model.taps[layer] = try gpu.buffer(bytes: model.maxRows * width * 4) }
+        let layers = Self.compared(layers: model.configuration.layers)
+        for (layer, _, _) in layers { model.taps[layer] = try gpu.buffer(bytes: model.maxRows * width * 4) }
 
         /// Runs one captured step and prints and checks how close it came.
         func compare(_ name: String, scores: ScoredRows) throws {
@@ -69,7 +72,7 @@ private func relativeError(_ ours: [Float], _ reference: [Float]) -> Float {
             let rows = capture.index.rows
             let result = try model.step(capture.index.tokens, scores: scores)
             print("\(name): GPU \(result.time.gpuSeconds) s, wall \(result.time.wallSeconds) s")
-            for (layer, tensor, limit) in Self.layers {
+            for (layer, tensor, limit) in layers {
                 let buffer = try #require(model.taps[layer])
                 let start = buffer.contents().bindMemory(to: Float.self, capacity: rows * width)
                 let error = relativeError(Array(UnsafeBufferPointer(start: start, count: rows * width)),
@@ -99,5 +102,40 @@ private func relativeError(_ ours: [Float], _ reference: [Float]) -> Float {
         try model.keep(5)
         try compare("r5", scores: .all)
         print("Metal holds \(gpu.device.currentAllocatedSize) bytes, of them the file \(file.mappingLength)")
+    }
+
+    /// The captured five rows at once against the same five one at a time, both after the captured 512, at the limits
+    /// that the captures are held to. It sets llama.cpp aside: its arithmetic for one row and for many is not the same
+    /// for every weight format.
+    @Test func rowsAtOnceMatchRowsOneByOne() throws {
+        let gpu = try GPU()
+        let file = try GGUFFile(url: URL(filePath: environment["DENDRITE_MODEL"] ?? ""))
+        let model = try QwenModel(gpu: gpu, file: file, contextTokens: 600)
+        let width = model.configuration.width
+        let layers = Self.compared(layers: model.configuration.layers)
+        for (layer, _, _) in layers { model.taps[layer] = try gpu.buffer(bytes: model.maxRows * width * 4) }
+        func tapped(_ layer: Int, rows: Int) throws -> [Float] {
+            let buffer = try #require(model.taps[layer])
+            let start = buffer.contents().bindMemory(to: Float.self, capacity: rows * width)
+            return Array(UnsafeBufferPointer(start: start, count: rows * width))
+        }
+        let before = try Case("c512").index.tokens, tokens = try Case("c5").index.tokens
+        _ = try model.step(before, scores: .none)
+        let together = try model.step(tokens, scores: .all)
+        let scores = tokens.indices.map { Array(together.scores(row: $0)) }, top = together.topTokens
+        let rows = try layers.map { try tapped($0.0, rows: tokens.count) }
+        try model.keep(0)
+        for (row, token) in tokens.enumerated() {
+            let one = try model.step([token], scores: .all)
+            for (index, (layer, _, limit)) in layers.enumerated() {
+                let error = relativeError(try tapped(layer, rows: 1), Array(rows[index][row * width..<(row + 1) * width]))
+                print("row \(row) alone: after layer \(layer), from the five together \(error)")
+                #expect(error <= limit, "row \(row) layer \(layer): \(error)")
+            }
+            let error = relativeError(Array(one.scores(row: 0)), scores[row])
+            print("row \(row) alone: scores from the five together \(error), top \(one.topTokens[0]) / \(top[row])")
+            #expect(error <= Self.scoreLimit, "row \(row): \(error)")
+            #expect(one.topTokens[0] == top[row], "row \(row)")
+        }
     }
 }

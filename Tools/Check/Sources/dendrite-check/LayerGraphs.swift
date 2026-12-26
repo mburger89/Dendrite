@@ -22,8 +22,14 @@ enum LayerTensors {
         common(i) + ["attn_q", "attn_k", "attn_v", "attn_output", "attn_q_norm", "attn_k_norm"].map { "blk.\(i).\($0).weight" }
     }
 
-    static let mtp = attention(64) + ["eh_proj", "enorm", "hnorm", "shared_head_norm"].map { "blk.64.nextn.\($0).weight" }
-    static let output = ["output_norm.weight", "output.weight"]
+    static func mtp(_ i: Int) -> [String] {
+        attention(i) + ["eh_proj", "enorm", "hnorm", "shared_head_norm"].map { "blk.\(i).nextn.\($0).weight" }
+    }
+
+    /// A file without an output table of its own scores with the word table.
+    static func output(_ has: (String) -> Bool) -> [String] {
+        ["output_norm.weight", has("output.weight") ? "output.weight" : "token_embd.weight"]
+    }
 }
 
 // MARK: - Pieces every layer has
@@ -55,28 +61,32 @@ private func finishLayer(_ g: Graph, _ w: Weights, _ i: Int, sequence: Tensor, i
 /// the conv history (window, then pending columns), the recurrent state and the inputs of up to 5 pending tokens.
 struct DeltaCache {
     static let slots = 5
-    static let channels = 10240
+    let channels: Int
+    let valueHeads: Int
     let conv: Tensor
     let state: Tensor
     let k: Tensor
     let v: Tensor
     let decayBeta: Tensor
 
-    init(_ store: Store) throws {
-        conv = try store.tensor(GGML_TYPE_F32, [Self.channels * (3 + Self.slots), 1])
-        state = try store.tensor(GGML_TYPE_F32, [128 * 128 * 48, 1])
+    init(_ store: Store, _ shape: ModelShape) throws {
+        channels = shape.channels
+        valueHeads = shape.valueHeads
+        conv = try store.tensor(GGML_TYPE_F32, [shape.channels * (3 + Self.slots), 1])
+        state = try store.tensor(GGML_TYPE_F32, [128 * 128 * shape.valueHeads, 1])
         k = try store.tensor(GGML_TYPE_F32, [2048 * Self.slots, 1])
-        v = try store.tensor(GGML_TYPE_F32, [6144 * Self.slots, 1])
-        decayBeta = try store.tensor(GGML_TYPE_F32, [48 * 2 * Self.slots, 1])
+        v = try store.tensor(GGML_TYPE_F32, [shape.valueWidth * Self.slots, 1])
+        decayBeta = try store.tensor(GGML_TYPE_F32, [shape.valueHeads * 2 * Self.slots, 1])
     }
 }
 
-/// `x` is [5120, rows]; `replay` pending tokens of the cache are run first, as after a rollback that kept them.
+/// `x` is [width, rows]; `replay` pending tokens of the cache are run first, as after a rollback that kept them.
 func deltaNetLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: DeltaCache, replay: Int, index i: Int = 0,
                    steps: inout [String: Tensor]) throws -> Tensor {
     let c = g.context
     let rows = x.ne[1]
-    let slots = DeltaCache.slots, channels = DeltaCache.channels
+    let slots = DeltaCache.slots, channels = cache.channels, heads = cache.valueHeads
+    let valueWidth = heads * ModelShape.deltaHeadSize
     precondition(replay >= 0 && replay <= slots)
     // llama.cpp keeps a batch pending only when it is short enough to be rolled back.
     let keep = rows >= 2 && rows <= slots
@@ -90,8 +100,8 @@ func deltaNetLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: DeltaCache, r
     let qkv2d: Tensor = ggml_mul_mat(c, t("attn_qkv.weight"), norm)
     let qkv: Tensor = ggml_reshape_3d(c, qkv2d, Int64(channels), Int64(rows), 1)
     let z: Tensor = ggml_mul_mat(c, t("attn_gate.weight"), norm)
-    var beta: Tensor = ggml_reshape_4d(c, ggml_mul_mat(c, t("ssm_beta.weight"), norm), 1, 48, Int64(rows), 1)
-    let alpha: Tensor = ggml_reshape_3d(c, ggml_mul_mat(c, t("ssm_alpha.weight"), norm), 48, Int64(rows), 1)
+    var beta: Tensor = ggml_reshape_4d(c, ggml_mul_mat(c, t("ssm_beta.weight"), norm), 1, Int64(heads), Int64(rows), 1)
+    let alpha: Tensor = ggml_reshape_3d(c, ggml_mul_mat(c, t("ssm_alpha.weight"), norm), Int64(heads), Int64(rows), 1)
     steps["qkv"] = qkv2d
     steps["z"] = z
     steps["beta_raw"] = beta
@@ -99,7 +109,7 @@ func deltaNetLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: DeltaCache, r
     beta = ggml_sigmoid(c, beta)
     let softplus: Tensor = ggml_softplus(c, ggml_add(c, alpha, t("ssm_dt.bias")))
     let decay2d: Tensor = ggml_mul(c, softplus, t("ssm_a"))
-    let decay: Tensor = ggml_reshape_4d(c, decay2d, 1, 48, Int64(rows), 1)
+    let decay: Tensor = ggml_reshape_4d(c, decay2d, 1, Int64(heads), Int64(rows), 1)
     steps["beta"] = beta
     steps["decay"] = decay2d
 
@@ -115,14 +125,14 @@ func deltaNetLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: DeltaCache, r
     g.run(ggml_cpy(c, tail, historyOut))
 
     let stateView: Tensor = ggml_view_2d(c, cache.state, cache.state.ne64(0), 1, cache.state.nb[1], 0)
-    let state: Tensor = ggml_reshape_4d(c, stateView, 128, 128, 48, 1)
+    let state: Tensor = ggml_reshape_4d(c, stateView, 128, 128, Int64(heads), 1)
     let convRaw: Tensor = ggml_ssm_conv(c, convInput, t("ssm_conv1d.weight"))
     let conv: Tensor = ggml_silu(c, convRaw)
     steps["conv_input"] = convInput
     steps["conv_raw"] = convRaw
     steps["conv_out"] = conv
 
-    let row = ggml_row_size(conv.pointee.type, 10240)
+    let row = ggml_row_size(conv.pointee.type, Int64(channels))
     func part(_ heads: Int, _ offset: Int) -> Tensor {
         ggml_view_4d(c, conv, 128, Int64(heads), Int64(rows), 1, ggml_row_size(conv.pointee.type, 128), row, row * rows,
                      offset * ggml_element_size(conv))
@@ -133,7 +143,7 @@ func deltaNetLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: DeltaCache, r
     }
     let q = l2Norm(part(16, 0))
     let k = l2Norm(part(16, 2048))
-    let v = part(48, 4096)
+    let v = part(heads, 4096)
     steps["q"] = q
     steps["k"] = k
     steps["v"] = v
@@ -146,19 +156,19 @@ func deltaNetLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: DeltaCache, r
         return ggml_reshape_4d(c, view, Int64(a), Int64(b), Int64(n), 1)
     }
     let ck: Tensor = ggml_reshape_4d(c, cache.k, 128, 16, Int64(slots), 1)
-    let cv: Tensor = ggml_reshape_4d(c, cache.v, 128, 48, Int64(slots), 1)
-    let cgb: Tensor = ggml_reshape_4d(c, cache.decayBeta, 1, 48, Int64(2 * slots), 1)
+    let cv: Tensor = ggml_reshape_4d(c, cache.v, 128, Int64(heads), Int64(slots), 1)
+    let cgb: Tensor = ggml_reshape_4d(c, cache.decayBeta, 1, Int64(heads), Int64(2 * slots), 1)
     let pk = pending(cache.k, 128, 16, slots)
-    let pv = pending(cache.v, 128, 48, slots)
-    let pgb = pending(cache.decayBeta, 1, 48, 2 * slots)
+    let pv = pending(cache.v, 128, heads, slots)
+    let pgb = pending(cache.decayBeta, 1, heads, 2 * slots)
 
     let result: Tensor = ggml_gated_delta_net_ext(c, q, k, v, decay, beta, state, pk, pv, pgb, replayed, keep)
-    let out: Tensor = ggml_view_4d(c, result, 128, 48, Int64(rows), 1, ggml_row_size(result.pointee.type, Int64(128)),
-                                   ggml_row_size(result.pointee.type, Int64(128 * 48)), ggml_row_size(result.pointee.type, Int64(128 * 48 * rows)), 0)
+    let out: Tensor = ggml_view_4d(c, result, 128, Int64(heads), Int64(rows), 1, ggml_row_size(result.pointee.type, Int64(128)),
+                                   ggml_row_size(result.pointee.type, Int64(valueWidth)), ggml_row_size(result.pointee.type, Int64(valueWidth * rows)), 0)
     steps["gdn_out"] = out
-    let size = 128 * 128 * 48
+    let size = 128 * 128 * heads
     let newState: Tensor = ggml_view_2d(c, result, Int64(size), 1, ggml_row_size(result.pointee.type, Int64(size)),
-                                        ggml_row_size(result.pointee.type, Int64(128 * 48 * rows)))
+                                        ggml_row_size(result.pointee.type, Int64(valueWidth * rows)))
     let stateOut: Tensor = ggml_view_2d(c, cache.state, Int64(size), 1, cache.state.nb[1], 0)
     steps["state_out"] = newState
     g.run(ggml_cpy(c, newState, stateOut))
@@ -175,9 +185,9 @@ func deltaNetLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: DeltaCache, r
     keepInput(decay, cgb, 0)
     keepInput(beta, cgb, slots)
 
-    let z2d: Tensor = ggml_view_4d(c, z, 128, 48, Int64(rows), 1, ggml_row_size(z.pointee.type, 128), z.nb[1], z.nb[1] * rows, 0)
+    let z2d: Tensor = ggml_view_4d(c, z, 128, Int64(heads), Int64(rows), 1, ggml_row_size(z.pointee.type, 128), z.nb[1], z.nb[1] * rows, 0)
     let gated: Tensor = ggml_mul(c, normed(g, out, t("ssm_norm.weight")), ggml_silu(c, z2d))
-    let flat: Tensor = ggml_reshape_2d(c, gated, 6144, Int64(rows))
+    let flat: Tensor = ggml_reshape_2d(c, gated, Int64(valueWidth), Int64(rows))
     steps["norm_gated"] = flat
     let projected: Tensor = ggml_mul_mat(c, t("ssm_out.weight"), flat)
     return finishLayer(g, w, i, sequence: projected, input: x, steps: &steps)
@@ -259,12 +269,13 @@ private func attentionBody(_ g: Graph, _ w: Weights, _ i: Int, _ normedRows: Ten
     var v: Tensor = ggml_mul_mat(c, t("attn_v"), normedRows)
     steps["qg"] = qg
     let element = ggml_element_size(qg)
-    var q: Tensor = ggml_view_3d(c, qg, Int64(d), 24, Int64(rows), element * d * 2, element * d * 2 * 24, 0)
+    let heads = qg.ne[0] / (2 * d)
+    var q: Tensor = ggml_view_3d(c, qg, Int64(d), Int64(heads), Int64(rows), element * d * 2, element * d * 2 * heads, 0)
     q = normed(g, q, t("attn_q_norm"))
     k = ggml_reshape_3d(c, k, Int64(d), 4, Int64(rows))
     k = normed(g, k, t("attn_k_norm"))
-    let gateView: Tensor = ggml_view_3d(c, qg, Int64(d), 24, Int64(rows), element * d * 2, element * d * 2 * 24, element * d)
-    let gate: Tensor = ggml_cont_2d(c, gateView, Int64(d * 24), Int64(rows))
+    let gateView: Tensor = ggml_view_3d(c, qg, Int64(d), Int64(heads), Int64(rows), element * d * 2, element * d * 2 * heads, element * d)
+    let gate: Tensor = ggml_cont_2d(c, gateView, Int64(d * heads), Int64(rows))
     v = ggml_reshape_3d(c, v, Int64(d), 4, Int64(rows))
     steps["gate"] = gate
     steps["q_norm"] = q
@@ -310,7 +321,7 @@ private func attentionBody(_ g: Graph, _ w: Weights, _ i: Int, _ normedRows: Ten
     return ggml_mul_mat(c, t("attn_output"), gated)
 }
 
-/// `x` is [5120, rows].
+/// `x` is [width, rows].
 func attentionLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: AttentionCache, depth: Int, _ rope: Rope, index i: Int = 3,
                     steps: inout [String: Tensor]) throws -> Tensor {
     let step = try AttentionStep(g, cache, rows: x.ne[1], depth: depth)
@@ -325,34 +336,33 @@ func attentionLayer(_ g: Graph, _ w: Weights, _ x: Tensor, _ cache: AttentionCac
 /// `h` is the model's hidden state before each row's token; `embeddings` is the token table. Gives the normed hidden
 /// states the output table reads.
 func mtpLayer(_ g: Graph, _ w: Weights, embeddings: Tensor, tokens: [Int32], h: Tensor, _ cache: AttentionCache, depth: Int,
-              _ rope: Rope, steps: inout [String: Tensor]) throws -> Tensor {
+              _ rope: Rope, index i: Int, steps: inout [String: Tensor]) throws -> Tensor {
     let c = g.context
-    let i = 64
     let step = try AttentionStep(g, cache, rows: tokens.count, depth: depth)
     let ids = try g.input(GGML_TYPE_I32, [tokens.count], tokens)
     let embedded: Tensor = ggml_get_rows(c, embeddings, ids)
-    let hn = normed(g, h, w["blk.64.nextn.hnorm.weight"])
-    let en = normed(g, embedded, w["blk.64.nextn.enorm.weight"])
+    let hn = normed(g, h, w["blk.\(i).nextn.hnorm.weight"])
+    let en = normed(g, embedded, w["blk.\(i).nextn.enorm.weight"])
     let both: Tensor = ggml_concat(c, en, hn, 0)
-    let input: Tensor = ggml_mul_mat(c, w["blk.64.nextn.eh_proj.weight"], both)
+    let input: Tensor = ggml_mul_mat(c, w["blk.\(i).nextn.eh_proj.weight"], both)
     steps["tok_embd"] = embedded
     steps["hnorm"] = hn
     steps["enorm"] = en
     steps["input"] = input
-    let norm = normed(g, input, w["blk.64.attn_norm.weight"])
+    let norm = normed(g, input, w["blk.\(i).attn_norm.weight"])
     steps["attn_norm"] = norm
     let attended = attentionBody(g, w, i, norm, cache, step, rope, steps: &steps)
     let out = finishLayer(g, w, i, sequence: attended, input: input, steps: &steps)
-    let head = normed(g, out, w["blk.64.nextn.shared_head_norm.weight"])
+    let head = normed(g, out, w["blk.\(i).nextn.shared_head_norm.weight"])
     steps["head_norm"] = head
     return head
 }
 
-/// The last norm and the output table: [248320, rows] scores.
+/// The last norm and the output table: [vocabulary, rows] scores.
 func outputTable(_ g: Graph, _ w: Weights, _ x: Tensor, steps: inout [String: Tensor]) -> Tensor {
     let norm = normed(g, x, w["output_norm.weight"])
     steps["norm"] = norm
-    let logits: Tensor = ggml_mul_mat(g.context, w["output.weight"], norm)
+    let logits: Tensor = ggml_mul_mat(g.context, w.tensors["output.weight"] ?? w["token_embd.weight"], norm)
     steps["logits"] = logits
     return logits
 }

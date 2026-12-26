@@ -43,6 +43,13 @@ private func line(_ start: String, _ text: String) throws -> String {
         #expect(text.contains("wrote the same 2 tokens"))
     }
 
+    @Test func theLineThatNamesTheModelIsNoPart() {
+        let raw = (["## model 4b-q4 2740937888 bytes", "## part write"] + writes()).joined(separator: "\n")
+        let text = SpeedSummary.lines(raw).joined(separator: "\n")
+        #expect(!text.contains("(no part)") && !text.contains("NO RECORDS"), "\(text)")
+        #expect(text.contains("== write"))
+    }
+
     @Test func turnsFarApartAreMarked() throws {
         let row = try line("write, median, to the picked token", summary(writes(ours: [95, 105])))
         #expect(row.contains("10.0 %") && row.contains("NOISY"))

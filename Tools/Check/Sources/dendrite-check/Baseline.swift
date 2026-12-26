@@ -18,7 +18,7 @@ struct StepResult: Encodable {
 /// last token and four guesses, a single token, and one MTP guess.
 func baseline(modelPath: String, runs: Int = 9) throws {
     // Bismuth's micro-batch for a hybrid model without experts.
-    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: false)
+    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: false, guessing: true)
     let tokens = try model.tokenize(captureText)
     let warmUps = 3
     let zeros = [Float](repeating: 0, count: model.width)
@@ -70,9 +70,9 @@ func baseline(modelPath: String, runs: Int = 9) throws {
         for _ in 0..<warmUps + runs {
             times.append(try seconds {
                 try model.draft([tokens[512]], states: [zeros], at: 512)
-                _ = try model.logits(model.drafter, row: 0)
+                _ = try model.logits(try model.drafter(), row: 0)
             })
-            guard llama_memory_seq_rm(llama_get_memory(model.drafter), 0, 512, -1) else { throw CheckError("could not roll back MTP") }
+            guard llama_memory_seq_rm(llama_get_memory(try model.drafter()), 0, 512, -1) else { throw CheckError("could not roll back MTP") }
         }
         return Array(times.dropFirst(warmUps))
     }

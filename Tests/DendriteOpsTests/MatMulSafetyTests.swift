@@ -62,6 +62,7 @@ private func product(_ matmul: MatMul, _ gpu: GPU, rows: Int, path: MatMulPath?)
 func thisGPULaysTheTensorOutAsAssumed() throws {
     let gpu = try GPU()
     #expect(MatMulAcceleratorFew.matches(try MatMulAcceleratorFew.readLayout(gpu)))
+    #expect(MatMulAcceleratorFew.matches(try MatMulAcceleratorFew.readLayout(gpu, kernel: "matmul_few_layout_bf16")))
     #expect(try MatMul(gpu: gpu).fastestPath(rows: 5) == .acceleratorFew)
 }
 
@@ -82,6 +83,48 @@ func anotherLayoutFallsBackToTheManyRowPath() throws {
     #expect(throws: GPUError.self) { try MatMulRow.checkPipeline(simdWidth: 32, mostThreads: 224, threads: 256) }
 }
 
+/// Eight simdgroups are 256 threads. Where a chip or compiler allows the kernel fewer, the split of the older
+/// formats serves, which needs 96.
+@Test func aRowSplitThePipelineCannotHoldFallsBackToThree() {
+    #expect(MatMulRow.simdgroups(8, mostThreads: 256) == 8)
+    #expect(MatMulRow.simdgroups(8, mostThreads: 224) == 3)
+    #expect(MatMulRow.simdgroups(2, mostThreads: 96) == 2)
+}
+
+/// Several simdgroups add up one BF16 product in many steps over the inputs. Without order between the steps some
+/// sums could be wrong, differently from run to run, which one run would not show.
+@Test(.enabled(if: haveAccelerators), arguments: [17, 64, 512])
+func aRepeatedBF16ProductIsTheSameEveryTime(rows: Int) throws {
+    let gpu = try GPU()
+    let inputs = 2048, outputs = 96
+    var random = Random(31)
+    let file = try matrixFile(.bf16, inputs: inputs, outputs: outputs,
+                              bytes: randomBytes(.bf16, elements: inputs * outputs, using: &random))
+    let w = try WeightMatrix(gpu: gpu, file: file, name: "w")
+    let input = try floatBuffer(gpu, (0..<rows * inputs).map { _ in Float.random(in: -1...1, using: &random) })
+    let output = try gpu.buffer(bytes: rows * outputs * 4)
+    let matmul = try MatMul(gpu: gpu), stream = try CommandStream(gpu: gpu)
+    var first: [UInt32] = [], different = 0
+    for _ in 0..<100 {
+        memset(output.contents(), 0, output.length)
+        _ = try stream.run { e in
+            try matmul.encode(e, w, input: input, inputOffset: 0, output: output, outputOffset: 0, rows: rows,
+                              path: .accelerator)
+        }
+        let bits = floats(output, count: rows * outputs).map(\.bitPattern)
+        if first.isEmpty { first = bits } else if bits != first { different += 1 }
+    }
+    #expect(different == 0, "\(different) of 99 repeats differ from the first")
+}
+
+/// The older formats and the width of the 27B model keep the split that was measured for them.
+@Test func theRowSplitOfTheOlderFormatsAndOf5120StaysThree() {
+    for type in [TensorType.iq4_XS, .q5_K, .q6_K, .f32] {
+        for inputs in [2560, 4096, 5120, 17408] { #expect(MatMulRow.simdgroups(type, inputs: inputs) == 3) }
+    }
+    for type in [TensorType.q4_K, .q8_0, .bf16] { #expect(MatMulRow.simdgroups(type, inputs: 5120) == 3) }
+}
+
 /// After `prepare`, no step of up to that many rows makes a pipeline or a buffer.
 @Test(arguments: [1, 16, 17, 300])
 func nothingIsMadeAfterPreparing(maxRows: Int) throws {
@@ -89,7 +132,8 @@ func nothingIsMadeAfterPreparing(maxRows: Int) throws {
     let matmul = try MatMul(gpu: gpu)
     var random = Random(19)
     // Every type, and widths on and off a whole share of the row kernel, the wider one last.
-    let shapes: [(TensorType, Int)] = [(.iq4_XS, 256), (.q5_K, 768), (.q6_K, 1024), (.f32, 100), (.iq4_XS, 5120)]
+    let shapes: [(TensorType, Int)] = [(.iq4_XS, 256), (.q5_K, 768), (.q6_K, 1024), (.q4_K, 2560), (.q8_0, 288),
+                                       (.bf16, 100), (.f32, 100), (.q8_0, 4096), (.iq4_XS, 5120)]
     let weights = try shapes.map { type, inputs in
         let file = try matrixFile(type, inputs: inputs, outputs: 3,
                                   bytes: randomBytes(type, elements: inputs * 3, using: &random))
@@ -108,4 +152,61 @@ func nothingIsMadeAfterPreparing(maxRows: Int) throws {
         }
     }
     #expect(matmul.made == prepared, "made while encoding")
+}
+
+/// A BF16 value goes beyond a half's range, which ends at 65504, and the accelerator paths work in halves. BF16 weights
+/// therefore go into the matrix unit as they are: nothing becomes infinity and the result stays exact.
+@Test(arguments: [MatMulPath.row, .acceleratorFew, .accelerator])
+func bf16WeightsBeyondAHalfsRangeStayExact(path: MatMulPath) throws {
+    let gpu = try GPU()
+    guard gpu.hasAccelerators || !path.needsAccelerators else { return }
+    let inputs = 512, outputs = 33
+    var random = Random(29)
+    let weights: [Float] = (0..<inputs * outputs).map { _ in Float.random(in: -1...1, using: &random) * 1e30 }
+    var bytes: [UInt8] = []
+    for w in weights {
+        bytes += [UInt8(truncatingIfNeeded: w.bitPattern >> 16), UInt8(truncatingIfNeeded: w.bitPattern >> 24)]
+    }
+    // And the largest and smallest there are, in the first output.
+    bytes.replaceSubrange(0..<8, with: [0x7f, 0x7f, 0x7f, 0xff, 0x80, 0x47, 0x01, 0x00])
+    let file = try matrixFile(.bf16, inputs: inputs, outputs: outputs, bytes: bytes)
+    let w = try WeightMatrix(gpu: gpu, file: file, name: "w")
+    for rows in [1, 5, 12, 40] {
+        var x: [Float] = (0..<rows * inputs).map { _ in Float.random(in: -1...1, using: &random) }
+        // The largest values meet nothing, so that no sum leaves a float.
+        for row in 0..<rows { x[row * inputs] = 0; x[row * inputs + 1] = 0 }
+        let input = try floatBuffer(gpu, x), output = try gpu.buffer(bytes: rows * outputs * 4)
+        _ = try CommandStream(gpu: gpu).run { e in
+            try MatMul(gpu: gpu).encode(e, w, input: input, inputOffset: 0, output: output, outputOffset: 0, rows: rows, path: path)
+        }
+        let y = floats(output, count: rows * outputs)
+        let infinite = y.filter { !$0.isFinite }.count
+        #expect(infinite == 0, "\(rows) rows")
+        let error = worstRowError(y, multiply(unpack(.bf16, bytes), inputs: inputs, x, rows: rows), outputs: outputs)
+        #expect(error <= 1e-3, "\(rows) rows: \(error)")
+    }
+}
+
+/// Every weight at Q8_0's smallest byte, -128, with a subnormal scale and with a large one.
+@Test(arguments: [UInt16(0x0001), 0x00c6, 0x3c00])
+func q8SmallestByteAndScales(scale: UInt16) throws {
+    let gpu = try GPU()
+    let inputs = 288, outputs = 33
+    let block = [UInt8(scale & 255), UInt8(scale >> 8)] + [UInt8](repeating: 0x80, count: 32)
+    let bytes = Array([[UInt8]](repeating: block, count: inputs / 32 * outputs).joined())
+    let file = try matrixFile(.q8_0, inputs: inputs, outputs: outputs, bytes: bytes)
+    let w = try WeightMatrix(gpu: gpu, file: file, name: "w")
+    var random = Random(31)
+    for path in testedPaths {
+        for rows in [1, 5, 40] {
+            let x: [Float] = (0..<rows * inputs).map { _ in Float.random(in: 0...1, using: &random) }
+            let input = try floatBuffer(gpu, x), output = try gpu.buffer(bytes: rows * outputs * 4)
+            _ = try CommandStream(gpu: gpu).run { e in
+                try MatMul(gpu: gpu).encode(e, w, input: input, inputOffset: 0, output: output, outputOffset: 0, rows: rows, path: path)
+            }
+            let error = worstRowError(floats(output, count: rows * outputs),
+                                      multiply(unpack(.q8_0, bytes), inputs: inputs, x, rows: rows), outputs: outputs)
+            #expect(error <= 1e-3, "\(path.rawValue), \(rows) rows: \(error)")
+        }
+    }
 }

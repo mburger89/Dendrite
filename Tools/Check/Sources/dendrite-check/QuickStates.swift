@@ -59,7 +59,8 @@ private func sampler(_ prompt: Prompt, seed: UInt32, vocabulary: Int) throws -> 
 
 /// Each prompt's answer, greedy or sampled with each of `seeds`; saved so that the guessing can run in a hold of its own.
 func quickWrite(modelPath: String, out: URL, limit: Int, fresh: Bool, seeds: [UInt32]) throws {
-    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true)
+    try requireStudyFile(modelPath)
+    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true, guessing: true)
     var texts: [QuickText] = []
     let chosen = fresh ? freshPrompts : prompts + moreLanguages
     let runs: [(Prompt, UInt32?)] = seeds.isEmpty ? chosen.map { ($0, nil) } : seeds.flatMap { seed in chosen.map { ($0, seed) } }
@@ -97,7 +98,8 @@ func quickStates(modelPath: String, reference: URL?, out: URL, depth: Int = 4, r
     for name in textNames where fixed != nil {
         texts.append(QuickText(kind: try require(kinds[name], "no kind"), tokens: try require(fixed?.texts[name], "no \(name)"), first: 0))
     }
-    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true)
+    try requireStudyFile(modelPath)
+    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true, guessing: true)
     let stateFile = out.appendingPathComponent("states.f32")
     FileManager.default.createFile(atPath: stateFile.path, contents: nil)
     let handle = try FileHandle(forWritingTo: stateFile)
@@ -126,9 +128,9 @@ func quickStates(modelPath: String, reference: URL?, out: URL, depth: Int = 4, r
                 var onText = true
                 for k in 0..<depth {
                     try model.draft([token], states: [state], at: p + k)
-                    let scores = UnsafeBufferPointer(start: try model.logits(model.drafter, row: 0), count: model.vocabSize)
+                    let scores = UnsafeBufferPointer(start: try model.logits(try model.drafter(), row: 0), count: model.vocabSize)
                     let top = try bestTokens(scores, count: 2)
-                    let pointer = try require(llama_get_embeddings_nextn_ith(model.drafter, 0), "no state from the MTP layer")
+                    let pointer = try require(llama_get_embeddings_nextn_ith(try model.drafter(), 0), "no state from the MTP layer")
                     state = Array(UnsafeBufferPointer(start: pointer, count: model.width))
                     try state.withUnsafeBytes { try handle.write(contentsOf: Data($0)) }
                     let real = Int(tokens[p + k + 1])
@@ -137,7 +139,7 @@ func quickStates(modelPath: String, reference: URL?, out: URL, depth: Int = 4, r
                     onText = onText && top[0].id == real
                     token = forced ? llama_token(real) : llama_token(top[0].id)
                 }
-                guard llama_memory_seq_rm(llama_get_memory(model.drafter), 0, llama_pos(p), -1) else { throw CheckError("could not roll back MTP") }
+                guard llama_memory_seq_rm(llama_get_memory(try model.drafter()), 0, llama_pos(p), -1) else { throw CheckError("could not roll back MTP") }
             }
             try model.draft([tokens[p]], states: [before(p)], at: p, scores: false)
         }

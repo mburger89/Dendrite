@@ -16,9 +16,12 @@ constant int row_simdgroups [[function_constant(3)]];  // in the threadgroup tha
 
 // The values of TensorType for the weights this kernel takes.
 constant int ROW_F32 = 0, ROW_Q5_K = 13, ROW_Q6_K = 14, ROW_IQ4_XS = 23;
-// The size of a packed type's block of 256 weights.
-constant uint row_block_bytes = row_type == ROW_IQ4_XS ? sizeof(dnr_iq4_block)
-                              : row_type == ROW_Q5_K ? sizeof(dnr_q5_block) : sizeof(dnr_q6_block);
+// The size of a type's block of 256 weights. F32 has none, and neither has a type this kernel does not know.
+constant uint row_block_bytes = row_type == ROW_F32    ? 0
+                              : row_type == ROW_IQ4_XS ? sizeof(dnr_iq4_block)
+                              : row_type == ROW_Q5_K   ? sizeof(dnr_q5_block)
+                              : row_type == ROW_Q6_K   ? sizeof(dnr_q6_block)
+                                                       : 0;
 
 // 4 bytes of IQ4_XS weights against 4 activations, their high nibbles against 4 more.
 static inline float dnr_row_iq4_word(uint word, float4 low_x, float4 high_x, threadgroup const float *table) {
@@ -114,3 +117,98 @@ kernel void matmul_row(device const uchar *weights [[buffer(0)]],
     for (int i = 0; i < row_simdgroups; i++) total += partial[i];
     y[row] = total;
 }
+
+// ------------------------------------------------------------------------------------------------ Q4_K, Q8_0, BF16
+// The same idea, in a kernel of their own so that the one above, and with it the older formats, stays as it was. A
+// format says what one unit of 32 weights needs of the activations and what it adds to the output. How many simdgroups
+// share an output is chosen by format and width, in MatMulRow.swift. Several outputs to a threadgroup, with each unit's
+// activations read once for all of them, were no faster (2, 4 and 8 outputs, on an M6).
+struct rows_q4 {
+    struct Unit { float4 a0, a1, a2, a3, b0, b1, b2, b3; float ta, tb; };
+    static inline Unit load(device const float *x, uint unit) {
+        uint g = (unit % 8) / 2;
+        device const packed_float4 *xb = (device const packed_float4 *)x + 64 * (unit / 8) + 16 * g + 4 * (unit % 2);
+        Unit u = { xb[0], xb[1], xb[2], xb[3], xb[8], xb[9], xb[10], xb[11], 0, 0 };
+        u.ta = dot(u.a0 + u.a1 + u.a2 + u.a3, float4(1));
+        u.tb = dot(u.b0 + u.b1 + u.b2 + u.b3, float4(1));
+        return u;
+    }
+    // Unit u is half u % 2 of group u / 2: 16 weights of each of two scales.
+    static inline float part(device const uchar *row, uint unit, thread const Unit &u) {
+        device const dnr_q4_block &block = *(device const dnr_q4_block *)(row + (unit / 8) * sizeof(dnr_q4_block));
+        uint at = unit % 8, g = at / 2;
+        uint4 q = uint4(*(device const packed_uint4 *)(block.qs + 16 * at));
+        uint4 qa = q & 0x0f0f0f0fu, qb = (q >> 4) & 0x0f0f0f0fu;
+        float sa = dot(dnr_row_bytes(qa.x), u.a0) + dot(dnr_row_bytes(qa.y), u.a1)
+                 + dot(dnr_row_bytes(qa.z), u.a2) + dot(dnr_row_bytes(qa.w), u.a3);
+        float sb = dot(dnr_row_bytes(qb.x), u.b0) + dot(dnr_row_bytes(qb.y), u.b1)
+                 + dot(dnr_row_bytes(qb.z), u.b2) + dot(dnr_row_bytes(qb.w), u.b3);
+        uint2 ma = dnr_q4_scale_min(block, 2 * g), mb = dnr_q4_scale_min(block, 2 * g + 1);
+        return dnr_half(block.d) * (float(ma.x) * sa + float(mb.x) * sb)
+             - dnr_half(block.dmin) * (float(ma.y) * u.ta + float(mb.y) * u.tb);
+    }
+};
+
+struct rows_q8 {
+    struct Unit { float4 x0, x1, x2, x3, x4, x5, x6, x7; };
+    static inline Unit load(device const float *x, uint unit) {
+        device const packed_float4 *xb = (device const packed_float4 *)x + 8 * unit;
+        Unit u = { xb[0], xb[1], xb[2], xb[3], xb[4], xb[5], xb[6], xb[7] };
+        return u;
+    }
+    // Unit u is block u. A block may start on any even byte, so nothing wider than 2 bytes is asked for at once.
+    static inline float part(device const uchar *row, uint unit, thread const Unit &u) {
+        device const uchar *block = row + unit * sizeof(dnr_q8_block);
+        device const packed_ushort4 *q = (device const packed_ushort4 *)(block + 2);
+        uint2 a = as_type<uint2>(ushort4(q[0])), b = as_type<uint2>(ushort4(q[1]));
+        uint2 c = as_type<uint2>(ushort4(q[2])), d = as_type<uint2>(ushort4(q[3]));
+        float s = dot(float4(as_type<char4>(a.x)), u.x0) + dot(float4(as_type<char4>(a.y)), u.x1)
+                + dot(float4(as_type<char4>(b.x)), u.x2) + dot(float4(as_type<char4>(b.y)), u.x3)
+                + dot(float4(as_type<char4>(c.x)), u.x4) + dot(float4(as_type<char4>(c.y)), u.x5)
+                + dot(float4(as_type<char4>(d.x)), u.x6) + dot(float4(as_type<char4>(d.y)), u.x7);
+        return dnr_half(*(device const ushort *)block) * s;
+    }
+};
+
+struct rows_bf16 {
+    typedef rows_q8::Unit Unit;
+    static inline Unit load(device const float *x, uint unit) { return rows_q8::load(x, unit); }
+    static inline float part(device const uchar *row, uint unit, thread const Unit &u) {
+        device const packed_ushort4 *w = (device const packed_ushort4 *)(row + 64 * unit);
+        return dot(dnr_row_bf16(w), u.x0) + dot(dnr_row_bf16(w + 1), u.x1) + dot(dnr_row_bf16(w + 2), u.x2)
+             + dot(dnr_row_bf16(w + 3), u.x3) + dot(dnr_row_bf16(w + 4), u.x4) + dot(dnr_row_bf16(w + 5), u.x5)
+             + dot(dnr_row_bf16(w + 6), u.x6) + dot(dnr_row_bf16(w + 7), u.x7);
+    }
+};
+
+template <typename Format>
+[[kernel]] void matmul_rows(device const uchar *weights [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *y [[buffer(2)]], constant uint &inputs [[buffer(3)]],
+                            constant uint &row_bytes [[buffer(4)]],
+                            uint output [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                            uint simdgroup [[simdgroup_index_in_threadgroup]],
+                            uint thread_index [[thread_index_in_threadgroup]],
+                            uint threads [[threads_per_threadgroup]]) {
+    threadgroup float partial[16];
+    const uint units = inputs / 32;
+    device const uchar *row = weights + ulong(output) * row_bytes;
+    float sum = 0;
+    for (uint unit = thread_index; unit < units; unit += threads) {
+        typename Format::Unit u = Format::load(x, unit);
+        sum += Format::part(row, unit, u);
+    }
+    // Only BF16 has rows that are not whole units.
+    for (uint i = 32 * units + thread_index; i < inputs; i += threads) sum += dnr_bf16(((device const ushort *)row)[i]) * x[i];
+    const float mine = simd_sum(sum);
+    if (lane == 0) partial[simdgroup] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (thread_index != 0) return;
+    float total = 0;
+    for (uint i = 0; i < threads / 32; i++) total += partial[i];
+    y[output] = total;
+}
+
+#define DNR_ROWS(format) \
+    template [[host_name("matmul_rows_" #format)]] [[kernel]] \
+    decltype(matmul_rows<rows_##format>) matmul_rows<rows_##format>;
+DNR_ROWS(q4) DNR_ROWS(q8) DNR_ROWS(bf16)

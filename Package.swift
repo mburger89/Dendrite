@@ -23,11 +23,13 @@ let package = Package(
         // What is measured when our speed is put beside llama.cpp's, the same code for both. Knows no engine.
         .target(name: "DendriteSpeed", dependencies: ["DendriteMetal"]),
         .executableTarget(name: "dendrite-proof", dependencies: ["DendriteQwen", "DendriteSpeed"]),
+        // What the tests of more than one target need to know about the model files. No product has it.
+        .target(name: "DendriteTestSupport", path: "Tests/Support"),
         .testTarget(name: "DendriteSpeedTests", dependencies: ["DendriteSpeed"]),
         .testTarget(name: "DendriteGGUFTests", dependencies: ["DendriteGGUF"]),
         .testTarget(name: "DendriteMetalTests", dependencies: ["DendriteMetal"]),
-        .testTarget(name: "DendriteOpsTests", dependencies: ["DendriteOps"]),
+        .testTarget(name: "DendriteOpsTests", dependencies: ["DendriteOps", "DendriteTestSupport"]),
         // The command line is a dependency for the judging of `compare`, which is tested without a GPU.
-        .testTarget(name: "DendriteQwenTests", dependencies: ["DendriteQwen", "dendrite-proof"]),
+        .testTarget(name: "DendriteQwenTests", dependencies: ["DendriteQwen", "dendrite-proof", "DendriteTestSupport"]),
     ]
 )

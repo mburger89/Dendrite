@@ -5,8 +5,8 @@ import Testing
 /// Judging our guesses against llama.cpp's, on made-up chains; the last test reads the committed file. No GPU, no model.
 @Suite struct GuessJudgingTests {
     /// Two positions, four guesses each. The guesses are 10, 11, 12, 13 and 20, 21, 22, 23; every gap is wide.
-    private static func reference(gap: Double = 5) -> GuessReference {
-        let guesses = [[10, 11, 12, 13], [20, 21, 22, 23]]
+    private static func reference(gap: Double = 5, first: Int = 10) -> GuessReference {
+        let guesses = [[first, 11, 12, 13], [20, 21, 22, 23]]
         return GuessReference(depth: 4, texts: [GuessReferenceText(
             name: "code", positions: [0, 8], guesses: guesses, second: guesses.map { $0.map { $0 + 100 } },
             best: Array(repeating: Array(repeating: 20, count: 4), count: 2),
@@ -159,5 +159,80 @@ import Testing
         let judged = try judgeGuesses(ours, against: reference)
         #expect(judged.all.compared == 4 * positions.count * 4)
         #expect(judged.passed)
+    }
+
+    private static let decides = "against guesses.1.json, llama.cpp reading one token at a time (this decides):"
+    private static let reported = "against guesses.json, llama.cpp reading many tokens at once (reported only):"
+    private static let right = ours([10, 11, 12, 13], [20, 21, 22, 23])
+
+    private struct Unreadable: Error {}
+
+    /// The file made one token at a time, whose first guess of the first chain is `first`.
+    private static func single(first: Int = 10) -> GuessReference {
+        var file = reference(first: first)
+        file.rows = 1
+        file.model = GuessModel(bytes: 1, fileType: "15")
+        return file
+    }
+
+    private static func many(first: Int = 10) -> GuessReference {
+        var file = reference(first: first)
+        file.model = GuessModel(bytes: 1, fileType: "15")
+        return file
+    }
+
+    /// Where a folder has llama.cpp's guesses made one token at a time, they are its exact reading and decide; the others
+    /// are reported after them.
+    @Test func theFileMadeOneTokenAtATimeDecides() throws {
+        let files = try GuessFiles(many: .success(Self.many(first: 99)), single: .success(Self.single()))
+        let judged = try files.judge(Self.right)
+        #expect(judged.passed)
+        #expect(judged.lines.first == Self.decides)
+        #expect(judged.lines.contains(Self.reported))
+        #expect(judged.lines.contains { $0.hasPrefix("FAILED: ") }, "the reported file's failures are still told")
+        // And the other way round: what only guesses.json holds does not pass.
+        #expect(try !files.judge(Self.ours([99, 11, 12, 13], [20, 21, 22, 23])).passed)
+    }
+
+    @Test func withoutASecondFileTheFirstDecidesAndTheLinesAreAsBefore() throws {
+        let files = try GuessFiles(many: .success(Self.reference()), single: nil)
+        let judged = try files.judge(Self.right)
+        #expect(judged.passed)
+        #expect(judged.lines == (try judgeGuesses(Self.right, against: Self.reference())).lines)
+    }
+
+    /// guesses.json decides nothing beside the other, so a bad one must not keep the judgement from being told.
+    @Test func aBadReportedFileIsALine() throws {
+        var short = Self.many()
+        short = GuessReference(depth: 4, model: short.model, texts: [GuessReferenceText(
+            name: "data", positions: [0], guesses: [[1, 2, 3, 4]], second: [[1, 2, 3, 4]], best: [[1, 1, 1, 1]],
+            gap: [[1, 1, 1, 1]])])
+        for bad: Result<GuessReference, any Error>? in [.failure(Unreadable()), .success(Self.single()), .success(short), nil] {
+            let judged = try GuessFiles(many: bad, single: .success(Self.single())).judge(Self.right)
+            #expect(judged.passed)
+            #expect(judged.lines.first == Self.decides)
+            #expect(judged.lines.contains("passed"))
+            #expect(judged.lines.last?.hasPrefix("guesses.json not judged: ") == true)
+        }
+    }
+
+    @Test func aBadDecidingFileIsAnError() {
+        var otherModel = Self.single()
+        otherModel.model = GuessModel(bytes: 2, fileType: "15")
+        let text = Self.reference().texts[0]
+        var oneDeep = GuessReference(depth: 1, texts: [GuessReferenceText(
+            name: text.name, positions: [0], guesses: [[10]], second: [[110]], best: [[20]], gap: [[5]])])
+        oneDeep.rows = 1
+        oneDeep.model = Self.single().model
+        for bad: Result<GuessReference, any Error> in [.failure(Unreadable()), .success(Self.many()),
+                                                        .success(otherModel), .success(oneDeep)] {
+            #expect(throws: (any Error).self) { try GuessFiles(many: .success(Self.many()), single: bad) }
+        }
+    }
+
+    /// Alone, guesses.json is the file made as before: one made one token at a time under its name is not it.
+    @Test func aFileMadeOneTokenAtATimeUnderTheOtherNameIsRefused() {
+        #expect(throws: (any Error).self) { try GuessFiles(many: .success(Self.single()), single: nil) }
+        #expect(throws: (any Error).self) { try GuessFiles(many: nil, single: nil) }
     }
 }

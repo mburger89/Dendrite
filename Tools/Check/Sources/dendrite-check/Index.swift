@@ -10,6 +10,8 @@ struct CaseIndex: Codable {
     var positions: [Int32]
     var logitRows: [Int]
     var tensors: [String: Entry]
+    /// 1 when llama.cpp took every token by itself (`capture --rows 1`); nil for the cases taken in one step each.
+    var atOnce: Int?
 }
 
 /// A captured case on disk.

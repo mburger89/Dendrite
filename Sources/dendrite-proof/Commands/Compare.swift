@@ -3,6 +3,22 @@ import DendriteMetal
 import DendriteQwen
 import Foundation
 
+/// An input of a reference folder (a text, its ids, the prompts). The folders of the other model files hold no texts of
+/// their own, so what is not there is taken from the folder `reference` beside it. Never used for llama.cpp's answers.
+func referenceInput(_ name: String, in directory: URL) -> URL {
+    let own = directory.appending(path: name)
+    if FileManager.default.fileExists(atPath: own.path) { return own }
+    return directory.standardizedFileURL.deletingLastPathComponent().appending(path: "reference/\(name)")
+}
+
+/// Refuses answers that were recorded from another model file than the one being run, which `bytes` is the size of. A
+/// file that records no model is let through.
+func requireRecordedModel(_ recorded: GuessModel?, in file: String, bytes: Int) throws {
+    guard let recorded, recorded.bytes != bytes else { return }
+    throw ProofFailure("\(file) was recorded from another model (a file of \(recorded.bytes) bytes) than the one being run "
+        + "(\(bytes) bytes): give the folder of this model's answers, or that model")
+}
+
 /// The whole model beside llama.cpp's reference answers (Tests/Fixtures/reference). The judging is in CompareJudging.swift.
 enum Compare: ProofCommand {
     static let name = "compare"
@@ -41,6 +57,11 @@ enum Compare: ProofCommand {
         }
         let texts: [Text]
     }
+    /// Which model file made a reading or the greedy texts.
+    private struct Recorded: Decodable {
+        struct How: Decodable { let model: GuessModel? }
+        let how: How?
+    }
     private struct Text {
         let name: String
         let ids: [Int32]
@@ -48,10 +69,19 @@ enum Compare: ProofCommand {
     }
 
     private static func read<T: Decodable>(_ type: T.Type, _ file: String, in directory: URL) throws -> T {
+        let input = file == "tokens.json" || file == "prompts.json"
         do {
-            return try JSONDecoder().decode(type, from: Data(contentsOf: directory.appending(path: file)))
+            let url = input ? referenceInput(file, in: directory) : directory.appending(path: file)
+            return try JSONDecoder().decode(type, from: Data(contentsOf: url))
         } catch {
             throw ProofFailure("\(file): \(error.localizedDescription)")
+        }
+    }
+
+    private static func requireRecordedModel(_ files: [String], in directory: URL, bytes: Int) throws {
+        for file in files {
+            try dendrite_proof.requireRecordedModel(read(Recorded.self, file, in: directory).how?.model, in: file,
+                                                    bytes: bytes)
         }
     }
 
@@ -117,13 +147,15 @@ enum Compare: ProofCommand {
             }
         }
 
-        let gpu = try GPU()
         let file = try GGUFFile(url: URL(filePath: model))
+        try requireRecordedModel(names.flatMap { ["\($0).512.json", "\($0).1.json"] } + ["greedy.json"], in: directory,
+                                 bytes: file.mappingLength)
+        let gpu = try GPU()
         var failures: [String] = []
 
         let tokenizer = try Tokenizer(file: file)
         for name in names {
-            let written = try String(contentsOf: directory.appending(path: "\(name).txt"), encoding: .utf8)
+            let written = try String(contentsOf: referenceInput("\(name).txt", in: directory), encoding: .utf8)
             let same = tokenizer.encode(written, parsesSpecial: false) == tokens.texts[name]
             print("tokenizer, \(name): \(same ? "the committed ids" : "OTHER IDS than the committed ones")")
             if !same { failures.append("the tokenizer gives other ids for \(name)") }
@@ -196,10 +228,11 @@ enum Compare: ProofCommand {
             throw ProofFailure("\(name): \(ids.count) tokens, but the readings have other lengths")
         }
 
-        let gpu = try GPU()
         let file = try GGUFFile(url: URL(filePath: path))
+        try requireRecordedModel(["\(name).512.json", "\(name).1.json"], in: directory, bytes: file.mappingLength)
+        let gpu = try GPU()
         let tokenizer = try Tokenizer(file: file)
-        let written = try String(contentsOf: directory.appending(path: "\(name).txt"), encoding: .utf8)
+        let written = try String(contentsOf: referenceInput("\(name).txt", in: directory), encoding: .utf8)
         guard tokenizer.encode(written, parsesSpecial: false) == ids else {
             throw ProofFailure("the tokenizer gives other ids for \(name)")
         }

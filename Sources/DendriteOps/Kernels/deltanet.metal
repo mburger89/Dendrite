@@ -5,20 +5,22 @@
 //   dn_prepare  convolution, SiLU, L2 norm of q and k, and the per-head decay and beta: one "record" per row
 //   dn_state    the recurrence over the state, then the head's RMS norm and the gate
 //
+// Compiled for a model's head counts (`HeadCounts`): 16 key heads and DNR_DELTA_VALUE_HEADS value heads of 128.
+//
 // Value row j of a head's 128×128 state depends on no other row, so a SIMD-group takes a few rows through every
 // token of the step in registers: the state is read once, and written at most once.
 #include <metal_stdlib>
 using namespace metal;
 
-constant constexpr uint kChannels = 10240;     // q 16×128, k 16×128, v 48×128
 constant constexpr uint kHead = 128;
 constant constexpr uint kKeyHeads = 16;
-constant constexpr uint kValueHeads = 48;
-constant constexpr uint kKeyStart = 2048;
-constant constexpr uint kValueStart = 4096;
-constant constexpr uint kDecayStart = 10240;   // in a record: exp(decay) for each value head
-constant constexpr uint kBetaStart = 10288;    // in a record: sigmoid(beta) for each value head
-constant constexpr uint kRecord = 10336;
+constant constexpr uint kValueHeads = DNR_DELTA_VALUE_HEADS;
+constant constexpr uint kKeyStart = kKeyHeads * kHead;
+constant constexpr uint kValueStart = 2 * kKeyHeads * kHead;
+constant constexpr uint kChannels = kValueStart + kValueHeads * kHead;   // q, k and v side by side
+constant constexpr uint kDecayStart = kChannels;                  // in a record: exp(decay) for each value head
+constant constexpr uint kBetaStart = kDecayStart + kValueHeads;   // in a record: sigmoid(beta) for each value head
+constant constexpr uint kRecord = kBetaStart + kValueHeads;
 constant constexpr uint kChunk = 16;           // tokens whose outputs are normed together
 
 constant int kDeltaSetting [[function_constant(0)]];
@@ -47,11 +49,11 @@ kernel void dn_carry(constant Step &step [[buffer(0)]],
 
 // MARK: - Everything before the state
 
-// One SIMD-group for each row and each of the 80 heads: 32 lanes × 4 channels.
+// One SIMD-group for each row and each of the heads of q, k and v: 32 lanes × 4 channels.
 kernel void dn_prepare(constant Step &step [[buffer(0)]],
                        device const float4 *history [[buffer(1)]],
                        device const float4 *qkv [[buffer(2)]],
-                       device const float4 *weights [[buffer(3)]],   // [4][10240], the oldest column first
+                       device const float4 *weights [[buffer(3)]],   // [4][channels], the oldest column first
                        device const float *alpha [[buffer(4)]],
                        device const float *betaRaw [[buffer(5)]],
                        device const float *dt [[buffer(6)]],
@@ -135,9 +137,9 @@ kernel void dn_state(constant Step &step [[buffer(0)]],
                      device float4 *state [[buffer(1)]],             // [head][value row][key], committed
                      device const float *pending [[buffer(2)]],
                      device const float *records [[buffer(3)]],
-                     device const float *z [[buffer(4)]],            // [row][48×128]
+                     device const float *z [[buffer(4)]],            // [row][value heads × 128]
                      device const float *norm [[buffer(5)]],         // the head norm's 128 weights
-                     device float *output [[buffer(6)]],             // [row][48×128]
+                     device float *output [[buffer(6)]],             // [row][value heads × 128]
                      device float *delta [[buffer(7), function_constant(kWritesDelta)]],
                      threadgroup float *shared [[threadgroup(0)]],   // [kChunk][128]
                      uint head [[threadgroup_position_in_grid]],

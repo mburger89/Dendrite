@@ -1,5 +1,6 @@
 import DendriteGGUF
 import DendriteMetal
+import DendriteTestSupport
 import Foundation
 import Metal
 import Testing
@@ -8,15 +9,26 @@ import Testing
 /// The folder `dendrite-check capture` filled, with what llama.cpp computed inside the model.
 private let capturePath = ProcessInfo.processInfo.environment["DENDRITE_CAPTURES"]
 
-/// (the activations that go in, the matrix, what llama.cpp got out)
-private let products = [
+/// (the activations that go in, the matrix, what llama.cpp got out), the same for every file
+private let commonProducts = [
     ("0.attn_norm", "blk.0.attn_qkv", "0.qkv"), ("0.attn_norm", "blk.0.attn_gate", "0.z"),
     ("0.attn_norm", "blk.0.ssm_alpha", "0.alpha"), ("0.norm_gated", "blk.0.ssm_out", "0.attn_out"),
     ("0.post_norm", "blk.0.ffn_up", "0.ffn_up"), ("0.ffn_swiglu", "blk.0.ffn_down", "0.ffn_out"),
     ("3.attn_norm", "blk.3.attn_q", "3.qg"), ("3.attn_norm", "blk.3.attn_v", "3.v"),
-    ("3.gated", "blk.3.attn_output", "3.attn_out"), ("64.ffn_swiglu", "blk.64.ffn_down", "64.ffn_out"),
-    ("output.norm", "output", "output.logits"),
+    ("3.gated", "blk.3.attn_output", "3.attn_out"),
 ]
+
+/// With the guessing layer's product where the file has one, and the table the scores come from: the word table where
+/// there is no `output.weight`.
+private func products(of model: GGUFFile) throws -> [(String, String, String)] {
+    guard case .int(let blocks) = model.metadata["qwen35.block_count"] else { throw MatMulError.badArguments("no layers") }
+    // The guessing layer is the block behind the model's own, which makes it the last one.
+    let index = blocks - 1
+    let guessing = model.tensors["blk.\(index).nextn.eh_proj.weight"] == nil ? []
+        : [("\(index).ffn_swiglu", "blk.\(index).ffn_down", "\(index).ffn_out")]
+    let table = model.tensors["output.weight"] == nil ? "token_embd" : "output"
+    return commonProducts + guessing + [("output.norm", table, "output.logits")]
+}
 
 private func values(_ folder: URL, _ name: String, count: Int) throws -> [Float] {
     let data = try Data(contentsOf: folder.appending(path: "\(name).f32"))
@@ -32,8 +44,9 @@ func realActivationsMatchFloatArithmetic(step: String) throws {
     let matmul = try MatMul(gpu: gpu)
     let model = try GGUFFile(url: URL(fileURLWithPath: modelPath ?? ""))
     let folder = URL(fileURLWithPath: capturePath ?? "").appending(path: step)
+    try requireFittingCaptures(folder)
     let rows = step == "c1" ? 1 : step == "c5" ? 5 : 512
-    for (inputName, matrix, outputName) in products {
+    for (inputName, matrix, outputName) in try products(of: model) {
         try autoreleasepool {
             let info = try model.tensor(matrix + ".weight")
             let inputs = info.shape[0], outputs = info.shape[1], compared = min(outputs, 2048)

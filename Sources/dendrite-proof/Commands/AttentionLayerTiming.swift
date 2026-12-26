@@ -68,16 +68,18 @@ enum AttentionLayerTiming: ProofCommand {
     private static func step(_ gpu: GPU, _ arguments: [String], rows: [Int], depths: [Int], capacity: Int) throws {
         let tuning = try tuning(arguments)
         let most = rows.max() ?? 1
-        let attention = try Attention(gpu: gpu, maxRows: most, tuning: tuning)
+        // Made-up queries need no model, so the sizes are the 27B's.
+        let heads = HeadCounts.qwen27B, gatedWidth = heads.query * KVCache.headWidth
+        let attention = try Attention(gpu: gpu, heads: heads, maxRows: most, tuning: tuning)
         let caches = try (0..<2).map { _ in
             let cache = try KVCache(gpu: gpu, maxTokens: capacity)
             fillHalves(cache.keyBuffer)
             fillHalves(cache.valueBuffer)
             return cache
         }
-        let queries = try floatsBuffer(gpu, bytes: Attention.queryBytes(rows: most), scale: 3)
-        let gates = try floatsBuffer(gpu, bytes: most * 12288 * 4, scale: 3)
-        let output = try gpu.buffer(bytes: most * 6144 * 4)
+        let queries = try floatsBuffer(gpu, bytes: Attention.queryBytes(rows: most, heads: heads), scale: 3)
+        let gates = try floatsBuffer(gpu, bytes: most * 2 * gatedWidth * 4, scale: 3)
+        let output = try gpu.buffer(bytes: most * gatedWidth * 4)
         let stream = try CommandStream(gpu: gpu)
         var next = 0
         for count in rows {
@@ -110,7 +112,10 @@ enum AttentionLayerTiming: ProofCommand {
         let file = try GGUFFile(url: URL(filePath: path))
         let most = rows.max() ?? 1
         let tuning = try tuning(arguments)
-        let workspace = try AttentionWorkspace(gpu: gpu, maxTokens: capacity, maxRows: most, tuning: tuning)
+        let configuration = try QwenConfiguration(file: file)
+        let workspace = try AttentionWorkspace(gpu: gpu, heads: configuration.heads, width: configuration.width,
+                                               feedForwardWidth: configuration.feedForwardWidth, maxTokens: capacity,
+                                               maxRows: most, tuning: tuning)
         let layers = try indexes.map { index in
             let layer = try AttentionLayer(workspace: workspace, file: file, index: index)
             fillHalves(layer.cache.keyBuffer)

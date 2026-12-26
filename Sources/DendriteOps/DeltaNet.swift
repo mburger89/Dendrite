@@ -19,17 +19,21 @@ public enum DeltaNetError: Error, CustomStringConvertible {
     }
 }
 
-/// The shapes of Qwen3.8's delta-net layers. The kernels are written for these sizes only.
-public enum DeltaNetShape {
-    public static let keyHeads = 16
-    public static let valueHeads = 48
-    public static let headSize = 128
+/// The shapes of a model's delta-net layers. Only the value heads differ between models.
+public struct DeltaNetShape: Sendable, Equatable {
+    public let keyHeads = 16
+    public let valueHeads: Int
+    public let headSize = 128
     /// q, k and v side by side: the width of `qkv` and of the convolution.
-    public static let channels = (2 * keyHeads + valueHeads) * headSize
+    public var channels: Int { (2 * keyHeads + valueHeads) * headSize }
     /// The width of `z` and of the step's output.
-    public static let outputs = valueHeads * headSize
-    public static let stateCount = valueHeads * headSize * headSize
-    static let record = channels + 2 * valueHeads
+    public var outputs: Int { valueHeads * headSize }
+    public var stateCount: Int { valueHeads * headSize * headSize }
+    var record: Int { channels + 2 * valueHeads }
+
+    public init(_ heads: HeadCounts) {
+        valueHeads = heads.deltaValues
+    }
 }
 
 /// The small per-layer weights that are not matrices.
@@ -48,7 +52,8 @@ public struct DeltaNetWeights: Sendable {
     }
 
     /// Reads the tensors of layer `index`.
-    public init(file: GGUFFile, index: Int) throws {
+    public init(file: GGUFFile, index: Int, heads: HeadCounts) throws {
+        let shape = DeltaNetShape(heads)
         func floats(_ name: String, _ count: Int) throws -> [Float] {
             let full = "blk.\(index).\(name)"
             let info = try file.tensor(full)
@@ -57,10 +62,10 @@ public struct DeltaNetWeights: Sendable {
                 (0..<count).map { bytes.loadUnaligned(fromByteOffset: 4 * $0, as: Float.self) }
             }
         }
-        convolution = try floats("ssm_conv1d.weight", 4 * DeltaNetShape.channels)
-        a = try floats("ssm_a", DeltaNetShape.valueHeads)
-        dtBias = try floats("ssm_dt.bias", DeltaNetShape.valueHeads)
-        norm = try floats("ssm_norm.weight", DeltaNetShape.headSize)
+        convolution = try floats("ssm_conv1d.weight", 4 * shape.channels)
+        a = try floats("ssm_a", shape.valueHeads)
+        dtBias = try floats("ssm_dt.bias", shape.valueHeads)
+        norm = try floats("ssm_norm.weight", shape.headSize)
     }
 }
 
@@ -74,6 +79,7 @@ public struct DeltaNetWeights: Sendable {
 /// the state is no longer what it counts as, and `invalidate()` has to say so: `CommandStream.run(advancing:)`
 /// does it.
 public final class DeltaNetState {
+    public let shape: DeltaNetShape
     /// `[head][value row][key]`, Float32.
     public let recurrent: any MTLBuffer
     public let maxRollback: Int
@@ -90,13 +96,15 @@ public final class DeltaNetState {
     /// False after `invalidate()`: no step can be encoded until `reset()` or `load`.
     public private(set) var isValid = true
 
-    public init(gpu: GPU, weights: DeltaNetWeights, maxRollback: Int) throws {
+    public init(gpu: GPU, heads: HeadCounts, weights: DeltaNetWeights, maxRollback: Int) throws {
         precondition(maxRollback >= 0)
-        let channels = DeltaNetShape.channels
-        precondition(weights.convolution.count == 4 * channels && weights.a.count == DeltaNetShape.valueHeads
-            && weights.dtBias.count == DeltaNetShape.valueHeads && weights.norm.count == DeltaNetShape.headSize)
+        let shape = DeltaNetShape(heads)
+        self.shape = shape
+        let channels = shape.channels
+        precondition(weights.convolution.count == 4 * channels && weights.a.count == shape.valueHeads
+            && weights.dtBias.count == shape.valueHeads && weights.norm.count == shape.headSize)
         self.maxRollback = maxRollback
-        recurrent = try gpu.buffer(bytes: DeltaNetShape.stateCount * 4)
+        recurrent = try gpu.buffer(bytes: shape.stateCount * 4)
         // The kernel wants the four columns apart, each with all its channels together.
         var transposed = [Float](repeating: 0, count: 4 * channels)
         for c in 0..<channels {
@@ -106,7 +114,7 @@ public final class DeltaNetState {
         a = try weights.a.withUnsafeBytes { try gpu.buffer(copying: $0) }
         dt = try weights.dtBias.withUnsafeBytes { try gpu.buffer(copying: $0) }
         norm = try weights.norm.withUnsafeBytes { try gpu.buffer(copying: $0) }
-        let pendingBytes = max(maxRollback, 1) * DeltaNetShape.record * 4
+        let pendingBytes = max(maxRollback, 1) * shape.record * 4
         pending = [try gpu.buffer(bytes: pendingBytes), try gpu.buffer(bytes: pendingBytes)]
         let historyBytes = (maxRollback + 3) * channels * 4
         history = [try gpu.buffer(bytes: historyBytes), try gpu.buffer(bytes: historyBytes)]
@@ -131,7 +139,7 @@ public final class DeltaNetState {
     /// Starts from a saved state: `recurrent` as above, `history` the last 3 raw qkv rows, oldest first.
     /// Only while no step is running.
     public func load(recurrent state: [Float], history rows: [Float]) {
-        precondition(state.count == DeltaNetShape.stateCount && rows.count == 3 * DeltaNetShape.channels)
+        precondition(state.count == shape.stateCount && rows.count == 3 * shape.channels)
         reset()
         _ = state.withUnsafeBytes { memcpy(recurrent.contents(), $0.baseAddress, $0.count) }
         _ = rows.withUnsafeBytes { memcpy(history[current].contents(), $0.baseAddress, $0.count) }
@@ -169,6 +177,7 @@ public final class DeltaNet {
     private static let chunk = 16
 
     public let maxRows: Int
+    public let shape: DeltaNetShape
     private let writesDelta: Bool
     /// How many of a head's 128 state rows one SIMD-group takes.
     public let rowsPerSIMDGroup: Int
@@ -176,11 +185,14 @@ public final class DeltaNet {
     private let records: any MTLBuffer
 
     /// With `writesDelta`, `encode` also needs a buffer for the delta-net's own output, before norm and gate.
-    public init(gpu: GPU, maxRows: Int, rowsPerSIMDGroup: Int? = nil, writesDelta: Bool = false) throws {
+    public init(gpu: GPU, heads: HeadCounts, maxRows: Int, rowsPerSIMDGroup: Int? = nil,
+                writesDelta: Bool = false) throws {
         precondition(maxRows > 0)
         self.maxRows = maxRows
         self.writesDelta = writesDelta
-        let library = try KernelLibrary(gpu: gpu, sources: ["deltanet.metal"], bundle: .module)
+        let shape = DeltaNetShape(heads)
+        self.shape = shape
+        let library = try KernelLibrary(gpu: gpu, sources: ["deltanet.metal"], bundle: .module, macros: heads.macros)
         let constants: [Int: Int32] = [0: writesDelta ? 1 : 0]
         carry = try library.pipeline("dn_carry", constants: constants)
         prepare = try library.pipeline("dn_prepare", constants: constants)
@@ -204,13 +216,14 @@ public final class DeltaNet {
         guard state.threadExecutionWidth == 32 else {
             throw DeltaNetError.needsSIMDWidth32(state.threadExecutionWidth)
         }
-        records = try gpu.buffer(bytes: maxRows * DeltaNetShape.record * 4)
+        records = try gpu.buffer(bytes: maxRows * shape.record * 4)
     }
 
-    /// One step of one layer. All buffers hold Float32, one row per token: `qkv` [rows, 10240], `z` and `output`
-    /// [rows, 6144], `alpha` and `beta` [rows, 48] as the projections give them. On a concurrent encoder the step
-    /// orders its own dispatches, but not those before and after it. The state counts as advanced at once, so the
-    /// commands have to be run, or the state invalidated. Throws `stateInvalid` for an invalidated state.
+    /// One step of one layer. All buffers hold Float32, one row per token: `qkv` [rows, channels], `z` and `output`
+    /// [rows, outputs], `alpha` and `beta` [rows, value heads] as the projections give them (see `DeltaNetShape`).
+    /// On a concurrent encoder the step orders its own dispatches, but not those before and after it. The state counts
+    /// as advanced at once, so the commands have to be run, or the state invalidated. Throws `stateInvalid` for an
+    /// invalidated state.
     public func encode(_ encoder: any MTLComputeCommandEncoder, _ layer: DeltaNetState,
                        qkv: any MTLBuffer, qkvOffset: Int = 0,
                        z: any MTLBuffer, zOffset: Int = 0,
@@ -220,20 +233,21 @@ public final class DeltaNet {
                        delta: (any MTLBuffer)? = nil, rows: Int) throws(DeltaNetError) {
         precondition(rows > 0 && rows <= maxRows, "1 to \(maxRows) rows")
         precondition((delta != nil) == writesDelta, "a delta buffer goes with writesDelta, and only with it")
+        precondition(layer.shape == shape, "the state is of a model with other head counts")
         func holds(_ buffer: any MTLBuffer, _ offset: Int, _ columns: Int, alignment: Int, _ name: String) {
             precondition(offset >= 0 && offset % alignment == 0, "\(name) offset must be a multiple of \(alignment)")
             precondition(offset + rows * columns * MemoryLayout<Float>.stride <= buffer.length,
                          "\(name) is too short for \(rows) rows")
         }
         // qkv is read four values at a time, the rest one by one.
-        holds(qkv, qkvOffset, DeltaNetShape.channels, alignment: 16, "qkv")
-        holds(z, zOffset, DeltaNetShape.outputs, alignment: 4, "z")
-        holds(alpha, alphaOffset, DeltaNetShape.valueHeads, alignment: 4, "alpha")
-        holds(beta, betaOffset, DeltaNetShape.valueHeads, alignment: 4, "beta")
-        holds(output, outputOffset, DeltaNetShape.outputs, alignment: 4, "output")
-        if let delta { holds(delta, 0, DeltaNetShape.outputs, alignment: 4, "delta") }
+        holds(qkv, qkvOffset, shape.channels, alignment: 16, "qkv")
+        holds(z, zOffset, shape.outputs, alignment: 4, "z")
+        holds(alpha, alphaOffset, shape.valueHeads, alignment: 4, "alpha")
+        holds(beta, betaOffset, shape.valueHeads, alignment: 4, "beta")
+        holds(output, outputOffset, shape.outputs, alignment: 4, "output")
+        if let delta { holds(delta, 0, shape.outputs, alignment: 4, "delta") }
         guard layer.isValid else { throw .stateInvalid }
-        let channels = DeltaNetShape.channels
+        let channels = shape.channels
         let base = max(0, rows - layer.maxRollback)
         var step = (UInt32(rows), UInt32(base), UInt32(layer.carried))
         let length = MemoryLayout.size(ofValue: step)
@@ -259,7 +273,7 @@ public final class DeltaNet {
         encoder.setBuffer(layer.a, offset: 0, index: 7)
         encoder.setBuffer(records, offset: 0, index: 8)
         encoder.setBuffer(layer.pending[new], offset: 0, index: 9)
-        encoder.dispatchThreadgroups(MTLSize(width: channels / DeltaNetShape.headSize, height: rows, depth: 1),
+        encoder.dispatchThreadgroups(MTLSize(width: channels / shape.headSize, height: rows, depth: 1),
                                      threadsPerThreadgroup: simd)
 
         encoder.orderAfterEarlierDispatches()  // The first two are independent; the state needs the records.
@@ -272,9 +286,9 @@ public final class DeltaNet {
         encoder.setBuffer(layer.norm, offset: 0, index: 5)
         encoder.setBuffer(output, offset: outputOffset, index: 6)
         if let delta { encoder.setBuffer(delta, offset: 0, index: 7) }
-        encoder.setThreadgroupMemoryLength(Self.chunk * DeltaNetShape.headSize * 4, index: 0)
+        encoder.setThreadgroupMemoryLength(Self.chunk * shape.headSize * 4, index: 0)
         encoder.dispatchThreadgroups(
-            MTLSize(width: DeltaNetShape.valueHeads, height: 1, depth: 1),
+            MTLSize(width: shape.valueHeads, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 128 / rowsPerSIMDGroup * 32, height: 1, depth: 1))
 
         layer.stepped(rows: rows, base: base)

@@ -324,6 +324,7 @@ private func quickRows(_ out: URL, perText: Int) throws -> (rows: [QuickRow], st
 }
 
 func quickEval(modelPath: String, out: URL, round: Int) throws {
+    try requireStudyFile(modelPath)
     let plan = Plan(round: round)
     let more = plan.more
     let ranks = plan.ranks, topRank = plan.topRank

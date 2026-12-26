@@ -36,6 +36,16 @@ enum Write: ProofCommand {
         }
     }
 
+    /// The name that output and records give the head: of the one the model uses (its `guessingHead` after the load),
+    /// not of the one asked for, as a table the quick head cannot reduce is scored with the full one. Comparing the two
+    /// heads is refused there: it would report the same full scoring under two names.
+    static func headName(asked: GuessingHead?, used: GuessingHead?, comparing: Bool = false) throws -> String? {
+        if comparing, asked != used {
+            throw ProofFailure("this model's output table can't be scored quickly: there are no two heads to compare")
+        }
+        return used.map { $0 == .quick ? "quick" : "full" }
+    }
+
     static func run(_ arguments: [String]) throws {
         func value<T: LosslessStringConvertible>(_ name: String, _ standard: T) throws -> T {
             guard let text = try option(name, in: arguments) else { return standard }

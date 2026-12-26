@@ -26,16 +26,15 @@ public struct AttentionTuning: Sendable {
     }
 }
 
-/// Causal attention with 24 query heads over 4 key/value heads, then the sigmoid gate.
+/// Causal attention with a model's query heads over 4 key/value heads, then the sigmoid gate.
 ///
 /// Many rows on a chip with neural accelerators (`attention_accelerator.metal`): one dispatch writes the queries as
 /// halves, one does the rest, a tile of queries to a threadgroup, which reads its key/value head once.
 ///
 /// Otherwise (`attention.metal`), two dispatches: the first takes every (key/value head, block of rows, chunk of keys)
-/// and leaves unfinished sums, the second joins them. A block's six query heads per row share one read of their
-/// key/value head.
+/// and leaves unfinished sums, the second joins them. A block's query heads of one key/value head (6 or 4 a row) share
+/// one read of it.
 public final class Attention {
-    private static let heads = 24
     private static let width = 256
     /// More threadgroups than this bring nothing, and each needs its own unfinished sums.
     private static let maxUnits = 128
@@ -44,10 +43,11 @@ public final class Attention {
 
     private struct Accelerated {
         let convert, attend: any MTLComputePipelineState
-        /// The queries as halves and what that rounding took away: 24 MB per thousand rows.
+        /// The queries as halves and what that rounding took away: 24 MB per thousand rows with 24 heads.
         let halves: any MTLBuffer
     }
 
+    private let heads: HeadCounts
     private let attend: any MTLComputePipelineState
     private let merge: any MTLComputePipelineState
     private let tuning: AttentionTuning
@@ -56,12 +56,14 @@ public final class Attention {
     private let statistics: any MTLBuffer
     private let accelerated: Accelerated?
 
-    public init(gpu: GPU, maxRows: Int, tuning: AttentionTuning = AttentionTuning()) throws(GPUError) {
+    public init(gpu: GPU, heads: HeadCounts, maxRows: Int,
+                tuning: AttentionTuning = AttentionTuning()) throws(GPUError) {
         precondition((1...5).contains(tuning.rowsPerBlock) && tuning.minKeysPerChunk > 0)
         precondition(tuning.keysPerStep % 8 == 0 && (8...64).contains(tuning.keysPerStep))
         precondition(tuning.threads % 32 == 0 && tuning.threads >= 64)
         precondition(maxRows > 0 && tuning.acceleratorFromRows > 0)
-        let library = try KernelLibrary(gpu: gpu, sources: ["attention.metal"], bundle: .module)
+        self.heads = heads
+        let library = try KernelLibrary(gpu: gpu, sources: ["attention.metal"], bundle: .module, macros: heads.macros)
         attend = try library.pipeline("attend", constants: [:])
         merge = try library.pipeline("attend_merge", constants: [:])
         self.tuning = tuning
@@ -69,7 +71,7 @@ public final class Attention {
         var accelerated: Accelerated?
         if gpu.hasAccelerators, maxRows >= tuning.acceleratorFromRows, #available(macOS 26, *) {
             let tensors = try KernelLibrary(gpu: gpu, sources: ["attention_accelerator.metal"], bundle: .module,
-                                            languageVersion: .version4_0)
+                                            languageVersion: .version4_0, macros: heads.macros)
             let attend = try tensors.pipeline("attend_accel", constants: [:])
             // A chip that cannot give the kernel its threadgroup does the attention in float, like one without
             // accelerators.
@@ -77,7 +79,8 @@ public final class Attention {
                                           simdWidth: attend.threadExecutionWidth) {
                 accelerated = Accelerated(
                     convert: try tensors.pipeline("attend_accel_queries", constants: [:]), attend: attend,
-                    halves: try gpu.buffer(bytes: 2 * maxRows * Self.heads * Self.width * MemoryLayout<Float16>.stride))
+                    halves: try gpu.buffer(bytes: 2 * maxRows * heads.query * Self.width
+                        * MemoryLayout<Float16>.stride))
             }
         }
         self.accelerated = accelerated
@@ -86,7 +89,7 @@ public final class Attention {
         let floatRows = accelerated == nil ? maxRows : min(maxRows, tuning.acceleratorFromRows - 1)
         let blocks = (floatRows + tuning.rowsPerBlock - 1) / tuning.rowsPerBlock
         let units = max(Self.maxUnits, KVCache.kvHeads * blocks)
-        let queries = (6 * tuning.rowsPerBlock + 7) / 8 * 8
+        let queries = (heads.queriesPerKVHead * tuning.rowsPerBlock + 7) / 8 * 8
         sums = try gpu.buffer(bytes: units * queries * Self.width * MemoryLayout<Float>.stride)
         statistics = try gpu.buffer(bytes: units * queries * MemoryLayout<SIMD2<Float>>.stride)
     }
@@ -103,9 +106,11 @@ public final class Attention {
     /// The bytes of the float path's unfinished sums, for the test of their size.
     var sumsLength: Int { sums.length }
 
-    /// The size of the `queries` buffer for this many rows: their 24 queries each, and 8 spare ones, because the
-    /// kernel loads queries in tiles of 8 and the last tile may reach past the last query.
-    public static func queryBytes(rows: Int) -> Int { (rows * heads + 8) * width * MemoryLayout<Float>.stride }
+    /// The size of the `queries` buffer for this many rows: their queries, and 8 spare ones, because the kernel loads
+    /// queries in tiles of 8 and the last tile may reach past the last query.
+    public static func queryBytes(rows: Int, heads: HeadCounts) -> Int {
+        (rows * heads.query + 8) * width * MemoryLayout<Float>.stride
+    }
 
     private struct Parameters {
         var rows: UInt32
@@ -130,17 +135,19 @@ public final class Attention {
         return Parameters(rows: UInt32(rows), position: UInt32(position), capacity: UInt32(capacity),
                           rowsPerBlock: UInt32(perBlock), blocks: UInt32(blocks),
                           chunks: UInt32((total + perChunk - 1) / perChunk), keysPerChunk: UInt32(perChunk),
-                          keysPerStep: UInt32(step), queriesPerUnit: UInt32((6 * perBlock + 7) / 8 * 8))
+                          keysPerStep: UInt32(step), queriesPerUnit: UInt32((heads.queriesPerKVHead * perBlock + 7) / 8 * 8))
     }
 
     /// `queries` is what `QueryKeyPrepare` writes, in a buffer of `queryBytes(rows:)`; `qg` still holds the gates. By
     /// the time the commands run, the cache must contain the rows' own keys and values, from `position` on. Commands of
-    /// an earlier step on this cache must have finished: this writes to it from the CPU. Writes [rows, 6144].
+    /// an earlier step on this cache must have finished: this writes to it from the CPU. Writes
+    /// [rows, query heads × 256].
     public func encode(_ e: any MTLComputeCommandEncoder, queries: any MTLBuffer, qg: any MTLBuffer, cache: KVCache,
                        output: any MTLBuffer, rows: Int, position: Int) {
         precondition(rows > 0 && rows <= maxRows && position >= 0 && position + rows <= cache.capacity,
                      "the rows must fit")
-        precondition(queries.length >= Self.queryBytes(rows: rows), "the query buffer needs its spare room")
+        precondition(queries.length >= Self.queryBytes(rows: rows, heads: heads),
+                     "the query buffer needs its spare room")
         if let accelerated, usesAccelerators(rows: rows) {
             encode(accelerated, e, queries: queries, qg: qg, cache: cache, output: output,
                    rows: rows, position: position)
@@ -172,13 +179,13 @@ public final class Attention {
             e.setBuffer(buffer, offset: 0, index: index)
         }
         e.setBytes(&p, length: length, index: 4)
-        e.dispatchThreadgroups(MTLSize(width: Self.heads, height: rows, depth: 1),
+        e.dispatchThreadgroups(MTLSize(width: heads.query, height: rows, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
     }
 
     private func encode(_ kernels: Accelerated, _ e: any MTLComputeCommandEncoder, queries: any MTLBuffer,
                         qg: any MTLBuffer, cache: KVCache, output: any MTLBuffer, rows: Int, position: Int) {
-        var count = UInt32(rows * Self.heads * Self.width)
+        var count = UInt32(rows * heads.query * Self.width)
         e.setComputePipelineState(kernels.convert)
         e.setBuffer(queries, offset: 0, index: 0)
         e.setBuffer(kernels.halves, offset: 0, index: 1)
@@ -194,7 +201,8 @@ public final class Attention {
         }
         e.setBytes(&shape, length: MemoryLayout.size(ofValue: shape), index: 5)
         e.dispatchThreadgroups(
-            MTLSize(width: (rows * 6 + Self.tile - 1) / Self.tile, height: KVCache.kvHeads, depth: 1),
+            MTLSize(width: (rows * heads.queriesPerKVHead + Self.tile - 1) / Self.tile, height: KVCache.kvHeads,
+                    depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.simdgroups * 32, height: 1, depth: 1))
     }
 }

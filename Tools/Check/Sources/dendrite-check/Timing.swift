@@ -103,6 +103,8 @@ final class Piece {
         let replayed = replay ?? (name == "deltanet" && (2...DeltaCache.slots).contains(rows) ? rows : 0)
         self.replay = replayed
         input = name == "deltanet" && captures != nil ? "captured" : "noise"
+        let shape = try ModelShape(file.optionalUint)
+        let width = shape.width
         let weightStore = try Store(maxTensors: 65536), cacheStore = try Store()
         var stores = [weightStore, cacheStore]
         let cells = max(1024, (depth + rows + 511) / 256 * 256)
@@ -133,7 +135,7 @@ final class Piece {
         switch name {
         case "deltanet":
             let sets = try weights(LayerTensors.deltaNet())
-            let caches = try sets.map { _ in try DeltaCache(cacheStore) }
+            let caches = try sets.map { _ in try DeltaCache(cacheStore, shape) }
             try cacheStore.allocate(metal)
             for cache in caches {
                 upload(noise(Int(ggml_nelements(cache.state)), scale: 0.01), to: cache.state)
@@ -150,10 +152,10 @@ final class Piece {
                 for cache in caches { try restore(cache, from: saved, replay: replayed) }
             }
             copies = sets.count
-            let input = captured ?? noise(5120 * rows)
+            let input = captured ?? noise(width * rows)
             add = { g, i, previous in
                 // Every repeat takes the same input; the previous output, times zero, only puts the repeats in line.
-                var x = try g.input(GGML_TYPE_F32, [5120, rows], input)
+                var x = try g.input(GGML_TYPE_F32, [width, rows], input)
                 if let previous { x = ggml_add(g.context, x, ggml_scale(g.context, ggml_view_1d(g.context, previous, 1, 0), 0)) }
                 var steps: [String: Tensor] = [:]
                 return try deltaNetLayer(g, sets[i % sets.count], x, caches[i % sets.count], replay: replayed, steps: &steps)
@@ -163,45 +165,46 @@ final class Piece {
             let caches = try attentionCaches(sets.count)
             let rope = try Rope(file)
             copies = sets.count
-            let input = noise(5120 * rows)
+            let input = noise(width * rows)
             add = { g, i, previous in
-                let x = try previous ?? g.input(GGML_TYPE_F32, [5120, rows], input)
+                let x = try previous ?? g.input(GGML_TYPE_F32, [width, rows], input)
                 var steps: [String: Tensor] = [:]
                 return try attentionLayer(g, sets[i % sets.count], x, caches[i % sets.count], depth: depth, rope, steps: &steps)
             }
         case "mtp":
-            let sets = try weights(LayerTensors.mtp)
+            let index = try shape.requiredGuessingLayer()
+            let sets = try weights(LayerTensors.mtp(index))
             let embeddingStore = try Store()
             let embeddings = try Weights.load(file, ["token_embd.weight"], copies: 1, into: embeddingStore, metal)[0]["token_embd.weight"]
             stores.append(embeddingStore)
             let caches = try attentionCaches(sets.count)
             let rope = try Rope(file)
             copies = sets.count
-            let input = noise(5120 * rows)
+            let input = noise(width * rows)
             let tokens = (0..<rows).map { Int32(1000 + $0) }
             add = { g, i, previous in
-                let h = try previous ?? g.input(GGML_TYPE_F32, [5120, rows], input)
+                let h = try previous ?? g.input(GGML_TYPE_F32, [width, rows], input)
                 var steps: [String: Tensor] = [:]
                 return try mtpLayer(g, sets[i % sets.count], embeddings: embeddings, tokens: tokens, h: h, caches[i % sets.count],
-                                    depth: depth, rope, steps: &steps)
+                                    depth: depth, rope, index: index, steps: &steps)
             }
         case "output":
-            let sets = try weights(LayerTensors.output)
+            let sets = try weights(LayerTensors.output(file.has))
             copies = sets.count
-            let input = noise(5120 * rows)
+            let input = noise(width * rows)
             add = { g, i, previous in
                 var steps: [String: Tensor] = [:]
-                return outputTable(g, sets[i % sets.count], try chained(g, input, [5120, rows], previous), steps: &steps)
+                return outputTable(g, sets[i % sets.count], try chained(g, input, [width, rows], previous), steps: &steps)
             }
         default:
             guard name.hasPrefix("matmul:") else { throw CheckError("unknown piece \(name)") }
             let tensor = String(name.dropFirst("matmul:".count))
             let sets = try weights([tensor])
             copies = sets.count
-            let width = try file.info(tensor).ne[0]
-            let input = noise(width * rows)
+            let columns = try file.info(tensor).ne[0]
+            let input = noise(columns * rows)
             add = { g, i, previous in
-                ggml_mul_mat(g.context, sets[i % sets.count][tensor], try chained(g, input, [width, rows], previous))
+                ggml_mul_mat(g.context, sets[i % sets.count][tensor], try chained(g, input, [columns, rows], previous))
             }
         }
         self.stores = stores

@@ -8,6 +8,8 @@ import Testing
 private let model = ProcessInfo.processInfo.environment["DENDRITE_MODEL"]
 private let captures = ProcessInfo.processInfo.environment["DENDRITE_CAPTURES"]
 
+private let hasGuessingLayer = model.map { (try? ModelShape(path: $0).guessingLayer) != nil } ?? false
+
 @Suite(.serialized, .enabled(if: model != nil && captures != nil))
 struct LayerGraphTests {
     private func captured(_ name: String) throws -> CapturedCase {
@@ -35,7 +37,7 @@ struct LayerGraphTests {
         try check(Replay(modelPath: model!).attention(saved), saved)
     }
 
-    @Test(arguments: ["c512", "c5", "c1", "r5"])
+    @Test(.enabled(if: hasGuessingLayer), arguments: ["c512", "c5", "c1", "r5"])
     func mtp(name: String) throws {
         let saved = try captured(name)
         try check(Replay(modelPath: model!).mtp(saved), saved)

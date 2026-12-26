@@ -3,6 +3,7 @@ import Metal
 import Testing
 import DendriteGGUF
 import DendriteMetal
+import DendriteTestSupport
 @testable import DendriteOps
 @testable import DendriteQwen
 
@@ -25,6 +26,7 @@ private struct Capture {
 
     init(_ name: String) throws {
         folder = URL(filePath: environment["DENDRITE_CAPTURES"] ?? "").appending(path: name)
+        try requireFittingCaptures(folder)
         index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: folder.appending(path: "index.json")))
     }
 
@@ -86,11 +88,31 @@ private func store(_ values: [Float], in buffer: any MTLBuffer, capacity: Int) {
     }
 }
 
-private let layers = [3, 64]
+private let names27BIQ4 = ModelFile.named == .iq4Of27B
+
+/// What the tests below run is read from the file, so a guessing layer that went unseen would drop its tests in
+/// silence. For the file the plan is measured on, it is written down.
+@Test(.enabled(if: names27BIQ4, "written down from the 27B IQ4_XS file"))
+func the27BIQ4FileHasSixtyFourLayersAndAGuessingLayer() {
+    #expect(named?.configuration.layers == 64)
+    #expect(named?.guessingLayer == 64)
+}
+
+/// The sizes of the model file the run names; nil without one. The captures have to be of the same file.
+private let named: (configuration: QwenConfiguration, guessingLayer: Int?)? = {
+    guard let path = environment["DENDRITE_MODEL"], let file = try? GGUFFile(url: URL(filePath: path)),
+          let configuration = try? QwenConfiguration(file: file) else { return nil }
+    // The guessing layer lies behind the model's own, so its index is their count.
+    let index = configuration.layers
+    let guesses = file.tensors["blk.\(index).nextn.eh_proj.weight"] != nil
+    return (configuration, guesses ? index : nil)
+}()
+/// The attention layers the captures hold: layer 3, and the guessing layer of a file that has one.
+private let layers = [3] + (named?.guessingLayer.map { [$0] } ?? [])
 /// In the order the whole layer can run them: c1 and c5 both follow c512, r5 follows c5.
 private let cases = ["c512", "c1", "c5", "r5"]
 
-/// Layers 3 and 64 against llama.cpp. First every operation of our own, fed the captured value before it; then the
+/// Layer 3 and the guessing layer against llama.cpp. First every operation of our own, fed the captured value before it; then the
 /// whole layer. The matrix multiplies have their own tests.
 @Suite(.enabled(if: haveCaptures), .serialized) struct CaptureTests {
     private func file() throws -> GGUFFile {
@@ -111,12 +133,15 @@ private let cases = ["c512", "c1", "c5", "r5"]
             let info = try file.tensor("blk.\(layer).\(tensor).weight")
             return try file.withBytes(of: info) { try gpu.buffer(copying: $0) }
         }
+        let configuration = try QwenConfiguration(file: file)
+        let heads = configuration.heads
+        let count = heads.query, gatedWidth = count * 256
         let norm = try RMSNorm(gpu: gpu), feed = try FeedForward(gpu: gpu)
-        let prepare = try QueryKeyPrepare(gpu: gpu, maxTokens: depth + rows)
-        let attention = try Attention(gpu: gpu, maxRows: rows)
+        let prepare = try QueryKeyPrepare(gpu: gpu, heads: heads, maxTokens: depth + rows)
+        let attention = try Attention(gpu: gpu, heads: heads, maxRows: rows)
         let cache = try KVCache(gpu: gpu, maxTokens: depth + rows)
         let stream = try CommandStream(gpu: gpu)
-        let width = 5120, ff = 17408
+        let width = configuration.width, ff = configuration.feedForwardWidth, epsilon = configuration.epsilon
         func output(_ count: Int) throws -> any MTLBuffer { try gpu.buffer(bytes: count * 4) }
 
         // The two norms, the activation and the last residual.
@@ -126,9 +151,9 @@ private let cases = ["c512", "c1", "c5", "r5"]
         let gate = try buffer("ffn_gate"), up = try buffer("ffn_up"), ffnOut = try buffer("ffn_out")
         let normWeight = try weight("attn_norm"), postWeight = try weight("post_attention_norm")
         _ = try stream.run { e in
-            norm.encode(e, input: input, weight: normWeight, output: normed, rows: rows, width: width, epsilon: 1e-6)
+            norm.encode(e, input: input, weight: normWeight, output: normed, rows: rows, width: width, epsilon: epsilon)
             norm.encode(e, input: attnOut, adding: input, sum: sum, weight: postWeight, output: post,
-                        rows: rows, width: width, epsilon: 1e-6)
+                        rows: rows, width: width, epsilon: epsilon)
             feed.encodeActivation(e, gate: gate, up: up, output: swiglu, count: rows * ff)
             feed.encodeAdd(e, ffnOut, residual, into: last, count: rows * width)
         }
@@ -139,7 +164,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         expectClose(read(last, rows * width), try captured("output"), "op \(layer) \(name) output")
 
         // Query norm and rotary. The key's input before its norm is not captured; the whole layer covers it.
-        let qg = try buffer("qg"), queries = try gpu.buffer(bytes: Attention.queryBytes(rows: rows))
+        let qg = try buffer("qg"), queries = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, heads: heads))
         let zeros = try output(rows * 1024)
         let qWeight = try weight("attn_q_norm"), kWeight = try weight("attn_k_norm")
         _ = try stream.run { e in
@@ -149,43 +174,44 @@ private let cases = ["c512", "c1", "c5", "r5"]
         let q = try captured("q")
         var ours: [Float] = []
         for row in 0..<rows {
-            for head in 0..<24 {
-                ours += read(queries, 256, offset: QueryKeyPrepare.queryOffset(head: head, row: row, rows: rows))
+            for head in 0..<count {
+                ours += read(queries, 256, offset: prepare.queryOffset(head: head, row: row, rows: rows))
             }
         }
         expectClose(ours, q, "op \(layer) \(name) q")
 
         // Attention and gate, from the captured queries and the captured cache.
-        let stored = queries.contents().bindMemory(to: Float.self, capacity: rows * 6144)
+        let stored = queries.contents().bindMemory(to: Float.self, capacity: rows * gatedWidth)
         for row in 0..<rows {
-            for head in 0..<24 {
-                let offset = QueryKeyPrepare.queryOffset(head: head, row: row, rows: rows)
-                for d in 0..<256 { stored[offset + d] = q[(row * 24 + head) * 256 + d] }
+            for head in 0..<count {
+                let offset = prepare.queryOffset(head: head, row: row, rows: rows)
+                for d in 0..<256 { stored[offset + d] = q[(row * count + head) * 256 + d] }
             }
         }
         // The saved state before the step, with this step's own keys and values after it.
         for (keys, state, step) in [(cache.keyBuffer, "state_k", "k"), (cache.valueBuffer, "state_v", "v")] {
             store(try (depth > 0 ? captured(state) : []) + captured(step), in: keys, capacity: cache.capacity)
         }
-        let gated = try output(rows * 6144)
+        let gated = try output(rows * gatedWidth)
         func attend() throws {
             _ = try stream.run { e in
                 attention.encode(e, queries: queries, qg: qg, cache: cache, output: gated, rows: rows, position: depth)
             }
         }
         try attend()
-        expectClose(read(gated, rows * 6144), try captured("gated"), "op \(layer) \(name) gated")
+        expectClose(read(gated, rows * gatedWidth), try captured("gated"), "op \(layer) \(name) gated")
         // Where the accelerators do the attention, the float path on the same real values is the judge of it. The
         // cases of 1 and 5 rows are on the float path already.
         #expect(attention.usesAccelerators(rows: rows) == (gpu.hasAccelerators && rows >= 6))
         if attention.usesAccelerators(rows: rows) {
-            let floats = try Attention(gpu: gpu, maxRows: rows, tuning: AttentionTuning(acceleratorFromRows: .max))
+            let floats = try Attention(gpu: gpu, heads: heads, maxRows: rows,
+                                       tuning: AttentionTuning(acceleratorFromRows: .max))
             #expect(!floats.usesAccelerators(rows: rows))
-            let inFloat = try output(rows * 6144)
+            let inFloat = try output(rows * gatedWidth)
             _ = try stream.run { e in
                 floats.encode(e, queries: queries, qg: qg, cache: cache, output: inFloat, rows: rows, position: depth)
             }
-            let apart = worstRow(read(gated, rows * 6144), read(inFloat, rows * 6144), columns: 6144)
+            let apart = worstRow(read(gated, rows * gatedWidth), read(inFloat, rows * gatedWidth), columns: gatedWidth)
             print("worst row \(layer) \(name) attention against the float path: \(apart)")
             #expect(apart < 1e-3, "op \(layer) \(name) attention against the float path: \(apart)")
         }
@@ -194,7 +220,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         for i in 0..<queries.length / 4 { stored[i] = Float(Float16(stored[i])) }
         try attend()
         // Measured: at most 2.2e-6 at 1 and 5 rows; at 512, where llama.cpp multiplies more coarsely, 6.5e-5.
-        expectClose(read(gated, rows * 6144), try captured("gated"), "op \(layer) \(name) gated, half query",
+        expectClose(read(gated, rows * gatedWidth), try captured("gated"), "op \(layer) \(name) gated, half query",
                     within: rows > 16 ? 1e-4 : 5e-6)
     }
 
@@ -202,7 +228,10 @@ private let cases = ["c512", "c1", "c5", "r5"]
     private func prepared(_ gpu: GPU, _ index: Int, _ capture: Capture) throws
         -> (layer: AttentionLayer, run: (MatMulPath?) throws -> [Float]) {
         let rows = capture.index.rows, depth = capture.index.depth
-        let layer = try AttentionLayer(gpu: gpu, file: file(), index: index, maxTokens: depth + rows, maxRows: rows)
+        let file = try file()
+        let layer = try AttentionLayer(gpu: gpu, file: file, index: index,
+                                       heads: QwenConfiguration(file: file).heads, maxTokens: depth + rows,
+                                       maxRows: rows)
         if depth > 0 {
             store(try capture.floats("\(index).state_k"), in: layer.cache.keyBuffer, capacity: layer.cache.capacity)
             store(try capture.floats("\(index).state_v"), in: layer.cache.valueBuffer, capacity: layer.cache.capacity)
@@ -240,7 +269,8 @@ private let cases = ["c512", "c1", "c5", "r5"]
 
         let many = rows > 16
         let limits: (output: Float, step: Float, stored: Float) =
-            many ? (2e-3, 2e-3, 1e-3) : index == 3 ? (1e-5, 1e-4, 1e-4) : (5e-4, 7e-4, 1e-4)
+            many ? (2e-3, 2e-3, 1e-3)
+                : index == 3 ? (Limits.named.shortLayerThreeOutput, 1e-4, 1e-4) : (5e-4, 7e-4, 1e-4)
         expectClose(first, try capture.floats("\(index).output"), "layer \(index) \(name) output",
                     within: limits.output)
         for step in Self.steps {
@@ -268,18 +298,18 @@ private let cases = ["c512", "c1", "c5", "r5"]
 
     /// The guessing layer against llama.cpp, from the captured tokens, states and saved keys and values: the front
     /// end, what `follow` stores, the layer on our own input, and the head; then the first row once more as a guess.
-    @Test(arguments: cases)
+    @Test(.enabled(if: named?.guessingLayer != nil, "this file has no guessing layer"), arguments: cases)
     func guessingLayerMatches(name: String) throws {
         let gpu = try GPU()
         let file = try file()
         let capture = try Capture(name)
         let rows = capture.index.rows, depth = capture.index.depth
         let configuration = try QwenConfiguration(file: file)
-        #expect(configuration.layers == 64)
+        let index = configuration.layers
         let width = configuration.width, vocabulary = configuration.vocabulary
         let tokens = capture.index.tokens
-        let shared = try LayerWorkspace(gpu: gpu, width: width, feedForwardWidth: configuration.feedForwardWidth,
-                                        maxRows: rows)
+        let shared = try LayerWorkspace(gpu: gpu, heads: configuration.heads, width: width,
+                                        feedForwardWidth: configuration.feedForwardWidth, maxRows: rows)
         let attention = try AttentionWorkspace(shared: shared, maxTokens: depth + rows,
                                                rotaryBase: configuration.rotaryBase)
         let guessing = try GuessingLayer(gpu: gpu, file: file, workspace: attention, configuration: configuration)
@@ -288,19 +318,19 @@ private let cases = ["c512", "c1", "c5", "r5"]
         let table = try OutputTable(gpu: gpu, file: file, workspace: shared, configuration: configuration, rows: 1)
         let stream = try CommandStream(gpu: gpu)
         if depth > 0 {
-            store(try capture.floats("64.state_k"), in: layer.cache.keyBuffer, capacity: layer.cache.capacity)
-            store(try capture.floats("64.state_v"), in: layer.cache.valueBuffer, capacity: layer.cache.capacity)
+            store(try capture.floats("\(index).state_k"), in: layer.cache.keyBuffer, capacity: layer.cache.capacity)
+            store(try capture.floats("\(index).state_v"), in: layer.cache.valueBuffer, capacity: layer.cache.capacity)
             layer.assumeStored(depth)
         }
         let many = rows > 16
         func expectRows(_ ours: [Float], _ step: String, columns: Int, within limit: Float = 1e-3) throws {
-            let error = worstRow(ours, try capture.floats("64.\(step)"), columns: columns)
+            let error = worstRow(ours, try capture.floats("\(index).\(step)"), columns: columns)
             print("worst row guessing \(name) \(step): \(error)")
             #expect(error < limit, "\(name) \(step): \(error)")
         }
 
         // The state of the token before each row's own is what llama.cpp saved.
-        try capture.floats("64.h").withUnsafeBytes { bytes in
+        try capture.floats("\(index).h").withUnsafeBytes { bytes in
             guessing.states.contents().copyMemory(from: try #require(bytes.baseAddress), byteCount: bytes.count)
         }
         let x = try gpu.buffer(bytes: rows * width * 4)
@@ -325,7 +355,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
                         : layer.cache.values(head: head, position: depth + row)
                 }
             }
-            let error = worstRow(ours, try capture.floats("64.\(key)").map { Float(Float16($0)) }, columns: 1024)
+            let error = worstRow(ours, try capture.floats("\(index).\(key)").map { Float(Float16($0)) }, columns: 1024)
             print("worst row guessing \(name) followed \(key): \(error)")
             #expect(error < 1e-3, "\(name) followed \(key): \(error)")
         }
@@ -356,10 +386,10 @@ private let cases = ["c512", "c1", "c5", "r5"]
             // At 512 rows the faster multiplies, which work in half precision there, were measured 1.09e-3 from float at
             // the worst row. The model never runs the whole layer on more than one row: a step only stores keys and
             // values, which are held to 1e-3 above.
-            let limit: Float = many && step == "output" ? 1.5e-3 : 1e-3
+            let limit: Float = !many ? 1e-3 : step == "output" ? 1.5e-3 : Limits.named.guessingHeadNorm
             #expect(error < limit, "\(name) \(step) against the float path: \(error)")
         }
-        let logits = try capture.floats("64.logits"), top = try capture.floats("64.top")
+        let logits = try capture.floats("\(index).logits"), top = try capture.floats("\(index).top")
         let scores = try gpu.buffer(bytes: vocabulary * 4)
         var worstLogits: Float = 0
         for (i, row) in capture.index.logitRows.enumerated() {
@@ -390,7 +420,8 @@ private let cases = ["c512", "c1", "c5", "r5"]
 
     /// The wider limits above must not hide a mistake of ours: every other multiply path is held against the same
     /// layer multiplying in float, row by row. The output within 1e-3; a step inside the layer within 1e-3 or llama.cpp's
-    /// own distance from float arithmetic at that step, whichever is larger.
+    /// own distance from float arithmetic at that step, whichever is larger. Some files have a wider figure than 1e-3 in
+    /// some cases (`Limits`).
     @Test(.enabled(if: !otherPaths.isEmpty, "this GPU has no accelerators"), arguments: layers, cases)
     func otherPathsMatchFloatArithmetic(layer index: Int, name: String) throws {
         let gpu = try GPU()
@@ -406,25 +437,27 @@ private let cases = ["c512", "c1", "c5", "r5"]
         }
         let exact = try values(.row)
         let columns = Self.steps.map { layer.step($0).columns }
+        let limit = Limits.named.otherPaths(name)
         for path in otherPaths {
             let ours = try values(path)
             for (i, step) in Self.steps.enumerated() {
                 let llama = worstRow(try capture.floats("\(index).\(step.rawValue)"), exact[i], columns: columns[i])
                 let error = worstRow(ours[i], exact[i], columns: columns[i])
                 print("worst row \(path) \(index) \(name) \(step.rawValue): \(error), llama.cpp \(llama)")
-                let holds = { #expect(error < max(1e-3, llama), "\(path) \(index) \(name) \(step.rawValue): \(error)") }
+                let holds = { #expect(error < max(limit, llama), "\(path) \(index) \(name) \(step.rawValue): \(error)") }
                 // Known, and the same on both half paths: layer 64's gated attention at 512 rows has a row 1.36e-3 from
                 // float arithmetic, where llama.cpp's worst is 1.19e-3. Its softmax is peaked, so that what the half
                 // queries, keys and values are off by grows.
                 withKnownIssue("a row of layer 64's gated attention is 1.36e-3 off") {
                     holds()
                 } when: {
-                    index == 64 && name == "c512" && step == .gated && error >= max(1e-3, llama) && error < 1.5e-3
+                    names27BIQ4 && index == 64 && name == "c512" && step == .gated
+                        && error >= max(limit, llama) && error < 1.5e-3
                 }
             }
             let error = worstRow(ours[Self.steps.count], exact[Self.steps.count], columns: layer.width)
             print("worst row \(path) \(index) \(name) output: \(error)")
-            #expect(error < 1e-3, "\(path) \(index) \(name) output: \(error)")
+            #expect(error < limit, "\(path) \(index) \(name) output: \(error)")
         }
     }
 }

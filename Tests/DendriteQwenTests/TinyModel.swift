@@ -1,7 +1,8 @@
 import DendriteGGUF
+import DendriteOps
 import Foundation
 
-/// A GGUF file of a made-up qwen35: two delta-net layers and one of attention, with the model's head sizes but narrow
+/// A GGUF file of a made-up qwen35: two delta-net layers and one of attention, with a model's head sizes but narrow
 /// rows and a small vocabulary, filled with random Float32. The vocabulary is over 4096, so that the search for the
 /// best token takes more than one chunk.
 struct TinyModel {
@@ -9,19 +10,22 @@ struct TinyModel {
     /// This model's own widths, and whether its matrices are packed: the narrow Float32 one unless asked otherwise.
     let rowWidth: Int, tokenCount: Int
     private let packed: Bool
+    let heads: HeadCounts
 
     struct Tensor {
         var shape: [Int]
         var type: TensorType = .f32
         var data: Data
+        /// A type number written in place of `type`'s, for a type that `TensorType` does not list.
+        var rawType: UInt32?
     }
 
     var tensors: [String: Tensor] = [:]
     var integers: [String: Int] = [
         "block_count": 3, "embedding_length": width, "feed_forward_length": feedForward,
-        "full_attention_interval": 3, "attention.head_count": 24, "attention.head_count_kv": 4,
+        "full_attention_interval": 3, "attention.head_count_kv": 4,
         "attention.key_length": 256, "attention.value_length": 256, "rope.dimension_count": 64, "ssm.conv_kernel": 4,
-        "ssm.state_size": 128, "ssm.group_count": 16, "ssm.time_step_rank": 48, "ssm.inner_size": 6144,
+        "ssm.state_size": 128, "ssm.group_count": 16,
     ]
     /// Metadata written as 64-bit integers, for values that 32 bits cannot hold. It wins over `integers`.
     var wideIntegers: [String: Int64] = [:]
@@ -59,10 +63,14 @@ struct TinyModel {
 
     /// With `guessing`, a fourth block as the guessing (MTP) layer: an attention layer with `nextn.*` tensors around it.
     init(seed: UInt64, guessing: Bool = false, width: Int = TinyModel.width, vocabulary: Int = TinyModel.vocabulary,
-         packed: Bool = false) {
+         packed: Bool = false, heads: HeadCounts = .qwen27B) {
         random = seed
-        (rowWidth, tokenCount, self.packed) = (width, vocabulary, packed)
+        (rowWidth, tokenCount, self.packed, self.heads) = (width, vocabulary, packed, heads)
         integers["embedding_length"] = width
+        integers["attention.head_count"] = heads.query
+        integers["ssm.time_step_rank"] = heads.deltaValues
+        let shape = DeltaNetShape(heads), queries = heads.query * 256
+        integers["ssm.inner_size"] = shape.outputs
         let w = width, ff = Self.feedForward, v = vocabulary
         add("token_embd.weight", [w, v], -1...1)
         add("output_norm.weight", [w], 0.5...1.5)
@@ -77,20 +85,20 @@ struct TinyModel {
             if index >= 2 {
                 add(prefix + "attn_q_norm.weight", [256], 0.5...1.5)
                 add(prefix + "attn_k_norm.weight", [256], 0.5...1.5)
-                add(prefix + "attn_q.weight", [w, 12288], -0.6...0.6)
+                add(prefix + "attn_q.weight", [w, 2 * queries], -0.6...0.6)
                 add(prefix + "attn_k.weight", [w, 1024], -0.6...0.6)
                 add(prefix + "attn_v.weight", [w, 1024], -0.3...0.3)
-                add(prefix + "attn_output.weight", [6144, w], -0.05...0.05)
+                add(prefix + "attn_output.weight", [queries, w], -0.05...0.05)
             } else {
-                add(prefix + "attn_qkv.weight", [w, 10240], -0.5...0.5)
-                add(prefix + "attn_gate.weight", [w, 6144], -0.5...0.5)
-                add(prefix + "ssm_alpha.weight", [w, 48], -0.3...0.3)
-                add(prefix + "ssm_beta.weight", [w, 48], -0.3...0.3)
-                add(prefix + "ssm_conv1d.weight", [4, 10240], -0.7...0.7)
-                add(prefix + "ssm_a", [48], -0.5 ... -0.001)
-                add(prefix + "ssm_dt.bias", [48], -2...1)
+                add(prefix + "attn_qkv.weight", [w, shape.channels], -0.5...0.5)
+                add(prefix + "attn_gate.weight", [w, shape.outputs], -0.5...0.5)
+                add(prefix + "ssm_alpha.weight", [w, shape.valueHeads], -0.3...0.3)
+                add(prefix + "ssm_beta.weight", [w, shape.valueHeads], -0.3...0.3)
+                add(prefix + "ssm_conv1d.weight", [4, shape.channels], -0.7...0.7)
+                add(prefix + "ssm_a", [shape.valueHeads], -0.5 ... -0.001)
+                add(prefix + "ssm_dt.bias", [shape.valueHeads], -2...1)
                 add(prefix + "ssm_norm.weight", [128], 0.5...1.5)
-                add(prefix + "ssm_out.weight", [6144, w], -0.05...0.05)
+                add(prefix + "ssm_out.weight", [shape.outputs, w], -0.05...0.05)
             }
         }
         if guessing {
@@ -106,6 +114,13 @@ struct TinyModel {
     }
 
     func open() throws -> GGUFFile {
+        let url = try write()
+        defer { try? FileManager.default.removeItem(at: url) }
+        return try GGUFFile(url: url)  // The mapping outlives the name.
+    }
+
+    /// The model as a file in the temporary folder, for the caller to remove.
+    func write() throws -> URL {
         var header = Data(), data = Data()
         func put<T: FixedWidthInteger>(_ value: T) {
             withUnsafeBytes(of: value.littleEndian) { header.append(contentsOf: $0) }
@@ -137,7 +152,7 @@ struct TinyModel {
             put(name)
             put(UInt32(tensor.shape.count))
             for size in tensor.shape { put(UInt64(size)) }
-            put(tensor.type.rawValue)
+            put(tensor.rawType ?? tensor.type.rawValue)
             put(UInt64(data.count))
             data.append(tensor.data)
             while data.count % 32 != 0 { data.append(0) }
@@ -145,7 +160,6 @@ struct TinyModel {
         while header.count % 32 != 0 { header.append(0) }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("dendrite-\(UUID().uuidString).gguf")
         try (header + data).write(to: url)
-        defer { try? FileManager.default.removeItem(at: url) }
-        return try GGUFFile(url: url)  // The mapping outlives the name.
+        return url
     }
 }

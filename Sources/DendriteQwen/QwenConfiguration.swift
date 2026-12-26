@@ -27,13 +27,17 @@ public enum QwenError: Error, Equatable, CustomStringConvertible {
     case nothingToKeep
     /// Guessing was asked of a file without the layer that does it.
     case noGuessingLayer
-    /// The quick head was asked of an output table it cannot reduce.
-    case quickHeadUnsupported(type: TensorType, width: Int)
+
+    private static var triedQueryHeads: String {
+        HeadCounts.tried.map(\.query).sorted().map(String.init).joined(separator: " or ")
+    }
 
     public var description: String {
         switch self {
         case .needsNewerSystem: "Dendrite needs an M5 or newer and macOS 26"
         case .missingValue(let key): "the file has no usable \(key)"
+        case .unsupportedValue("qwen35.attention.head_count", _, let found):
+            "qwen35.attention.head_count is \(found); only \(Self.triedQueryHeads) is supported"
         case .unsupportedValue(let key, let expected, let found): "\(key) is \(found); only \(expected) is supported"
         case .wrongShape(let tensor, let expected, let found): "\(tensor) has shape \(found), expected \(expected)"
         case .unsupportedType(let tensor, let type): "\(tensor) has the unsupported type \(type)"
@@ -52,14 +56,11 @@ public enum QwenError: Error, Equatable, CustomStringConvertible {
         case .cannotKeep(let accepted, let allowed): "keep(\(accepted)) where only \(allowed) is possible"
         case .nothingToKeep: "there is no step to keep tokens of"
         case .noGuessingLayer: "the file has no guessing (MTP) layer, so the model cannot be made with guessing"
-        case .quickHeadUnsupported(let type, let width):
-            "the quick head needs a Q6_K output table with rows of a multiple of 1024 weights; this one is \(type) "
-                + "with rows of \(width). Guess with the full table"
         }
     }
 }
 
-/// The sizes of a Qwen3.8 model, read from the file's metadata and checked against the tensors that belong to no
+/// The sizes of a Qwen model, read from the file's metadata and checked against the tensors that belong to no
 /// single layer. Each layer checks its own.
 public struct QwenConfiguration: Sendable, Equatable {
     /// The layers of the model itself; the guessing (MTP) layer behind them is not counted.
@@ -69,8 +70,12 @@ public struct QwenConfiguration: Sendable, Equatable {
     /// Every this many layers is one of attention; the others are delta-net layers.
     public let attentionInterval: Int
     public let vocabulary: Int
+    /// The table the scores come from: `output.weight`, or the word table in a file that has one table for both.
+    public let outputTensor: String
     public let rotaryBase: Float
     public let epsilon: Float
+    /// What the kernels are compiled for.
+    public let heads: HeadCounts
 
     public func isAttention(layer: Int) -> Bool { (layer + 1) % attentionInterval == 0 }
 
@@ -87,20 +92,29 @@ public struct QwenConfiguration: Sendable, Equatable {
             }
             return Float(value)
         }
-        // The kernels are written for these sizes.
-        let fixed = [
-            ("attention.head_count", AttentionWorkspace.heads), ("attention.head_count_kv", KVCache.kvHeads),
-            ("attention.key_length", KVCache.headWidth), ("attention.value_length", KVCache.headWidth),
-            ("rope.dimension_count", 64), ("ssm.conv_kernel", 4), ("ssm.state_size", DeltaNetShape.headSize),
-            ("ssm.group_count", DeltaNetShape.keyHeads), ("ssm.time_step_rank", DeltaNetShape.valueHeads),
-            ("ssm.inner_size", DeltaNetShape.outputs),
-        ]
-        for (key, expected) in fixed {
+        func require(_ key: String, _ expected: Int) throws {
             let found = try integer(key)
             guard found == expected else {
                 throw QwenError.unsupportedValue(key: "qwen35.\(key)", expected: expected, found: found)
             }
         }
+        // The head counts go into the kernels, in the pairs that have been tried: the query heads say which value
+        // heads go with them.
+        let queryHeads = try integer("attention.head_count")
+        guard let tried = HeadCounts.tried.first(where: { $0.query == queryHeads }) else {
+            throw QwenError.unsupportedValue(key: "qwen35.attention.head_count", expected: HeadCounts.qwen27B.query,
+                                             found: queryHeads)
+        }
+        heads = tried
+        try require("ssm.time_step_rank", tried.deltaValues)
+        // The kernels are written for these sizes.
+        let shape = DeltaNetShape(tried)
+        let fixed = [
+            ("attention.head_count_kv", KVCache.kvHeads), ("attention.key_length", KVCache.headWidth),
+            ("attention.value_length", KVCache.headWidth), ("rope.dimension_count", 64), ("ssm.conv_kernel", 4),
+            ("ssm.state_size", shape.headSize), ("ssm.group_count", shape.keyHeads), ("ssm.inner_size", shape.outputs),
+        ]
+        for (key, expected) in fixed { try require(key, expected) }
         let guessing = file.metadata["qwen35.nextn_predict_layers"] == nil ? 0 : try integer("nextn_predict_layers")
         let blockCount = try integer("block_count")
         // Also keeps the difference below from overflowing: the file's numbers are 64 bits.
@@ -136,11 +150,18 @@ public struct QwenConfiguration: Sendable, Equatable {
         guard embedding.shape.count == 2, embedding.shape[0] == width else {
             throw QwenError.wrongShape(tensor: embedding.name, expected: [width, 0], found: embedding.shape)
         }
-        guard embedding.type == .f32 || embedding.type == .iq4_XS else {
+        guard Embedding.types.contains(embedding.type) else {
             throw QwenError.unsupportedType(tensor: embedding.name, type: embedding.type)
         }
         vocabulary = embedding.shape[1]
-        for (name, shape) in [("output_norm.weight", [width]), ("output.weight", [width, vocabulary])] {
+        // Only a table that is really missing is stood in for. One of a type we can't read is an error: the word table
+        // has the same shape and would give wrong text without a sign.
+        do {
+            outputTensor = try file.tensor("output.weight").name
+        } catch GGUFError.missingTensor {
+            outputTensor = "token_embd.weight"
+        }
+        for (name, shape) in [("output_norm.weight", [width]), (outputTensor, [width, vocabulary])] {
             let info = try file.tensor(name)
             guard info.shape == shape else {
                 throw QwenError.wrongShape(tensor: name, expected: shape, found: info.shape)

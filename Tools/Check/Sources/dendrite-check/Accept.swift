@@ -32,7 +32,7 @@ struct GuessList {
 func accept(modelPath: String, indices: [Int], limit: Int, out: URL, sizes: [Int] = [], files: [(String, URL)] = [], depth: Int = 8) throws {
     // Before the model is loaded, so that a bad file costs no time.
     let listed = try files.map { name, url in (name, try tokenList(name, url)) }
-    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true)
+    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: true, guessing: true)
     let special = specialTokens(try require(llama_model_get_vocab(model.model), "no vocabulary"))
     var lists = [GuessList(name: "full", size: model.vocabSize, ids: nil)]
     lists += sizes.map { GuessList(name: "order-\($0)", size: $0, ids: firstTokens($0, special: special)) }
@@ -71,13 +71,13 @@ func accept(modelPath: String, indices: [Int], limit: Int, out: URL, sizes: [Int
             for step in 0..<depth where !alive.isEmpty {
                 try model.draft([tokens[p + step]], states: [state], at: p + step)
                 let written = Int(tokens[p + step + 1])
-                let scores = UnsafeBufferPointer(start: try model.logits(model.drafter, row: 0), count: model.vocabSize)
+                let scores = UnsafeBufferPointer(start: try model.logits(try model.drafter(), row: 0), count: model.vocabSize)
                 alive = alive.filter { bestToken(scores, allowed: lists[$0].ids) == written }
                 for i in alive { counts[i] += 1 }
-                let pointer = try require(llama_get_embeddings_nextn_ith(model.drafter, 0), "no state from the MTP layer")
+                let pointer = try require(llama_get_embeddings_nextn_ith(try model.drafter(), 0), "no state from the MTP layer")
                 state = Array(UnsafeBufferPointer(start: pointer, count: model.width))
             }
-            guard llama_memory_seq_rm(llama_get_memory(model.drafter), 0, llama_pos(p), -1) else { throw CheckError("could not roll back MTP") }
+            guard llama_memory_seq_rm(llama_get_memory(try model.drafter()), 0, llama_pos(p), -1) else { throw CheckError("could not roll back MTP") }
             for i in lists.indices { right[i].append(counts[i]) }
             try model.draft([tokens[p]], states: [before(p)], at: p, scores: false)
         }

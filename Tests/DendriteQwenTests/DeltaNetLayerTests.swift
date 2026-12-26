@@ -2,6 +2,7 @@ import DendriteGGUF
 import DendriteMetal
 import DendriteOps
 import DendriteQwen
+import DendriteTestSupport
 import Foundation
 import Metal
 import Testing
@@ -48,7 +49,7 @@ struct DeltaNetLayerTests {
         for (i, name) in names.enumerated() {
             let error = worstRow(ours.values[i], exact.values[i], columns: ours.columns[i])
             print("worst row c512 \(name): \(error) from float arithmetic")
-            #expect(error < Self.limit, "\(name): \(error)")
+            #expect(error < Limits.named.deltaNetPrompt, "\(name): \(error)")
         }
     }
 
@@ -147,14 +148,17 @@ private struct LayerRig {
         stream = try CommandStream(gpu: gpu)
         captures = try #require(Self.path("DENDRITE_CAPTURES"))
         let file = try GGUFFile(url: #require(Self.path("DENDRITE_MODEL")))
-        layer = try DeltaNetLayer(gpu: gpu, file: file, index: 0, maxGuesses: maxGuesses)
+        layer = try DeltaNetLayer(gpu: gpu, file: file, index: 0, heads: QwenConfiguration(file: file).heads,
+                                  maxGuesses: maxGuesses)
         let bytes = layer.workspace.maxRows * layer.workspace.width * 4
         input = try gpu.buffer(bytes: bytes)
         output = try gpu.buffer(bytes: bytes)
     }
 
     func read(_ name: String, _ tensor: String) throws -> [Float] {
-        let data = try Data(contentsOf: captures.appendingPathComponent("\(name)/0.\(tensor).f32"))
+        let folder = captures.appendingPathComponent(name)
+        try requireFittingCaptures(folder)
+        let data = try Data(contentsOf: folder.appendingPathComponent("0.\(tensor).f32"))
         return data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
     }
 

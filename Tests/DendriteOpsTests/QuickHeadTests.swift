@@ -5,23 +5,33 @@ import Metal
 import Testing
 @testable import DendriteOps
 
-/// A made-up Q6_K table as a GGUF file: `outputs` rows of `inputs` weights, a common part in every row so that the mean
-/// row matters.
-private func madeUpTable(inputs: Int, outputs: Int) throws -> (file: GGUFFile, rows: [[Float]]) {
+/// A made-up table as a GGUF file: `outputs` rows of `inputs` weights, a common part in every row so that the mean
+/// row matters. Q6_K or BF16.
+private func madeUpTable(_ type: TensorType = .q6_K, inputs: Int, outputs: Int) throws -> (file: GGUFFile, rows: [[Float]]) {
     var random = SeededFloats(state: 11)
     var bytes: [UInt8] = []
-    for _ in 0..<(outputs * inputs / 256) {
-        var block = [UInt8](repeating: 0, count: 210)
-        for i in 0..<192 { block[i] = UInt8((random.next() + 1) * 127.9) }
-        for i in 0..<16 { block[192 + i] = UInt8(bitPattern: Int8(random.next() * 100)) }
-        let d = Float16(0.0004).bitPattern
-        block[208] = UInt8(d & 255)
-        block[209] = UInt8(d >> 8)
-        bytes += block
+    if type == .bf16 {
+        let common = random.floats(inputs)
+        for _ in 0..<outputs { bytes += bf16Bytes(common.map { $0 + random.next() }) }
+    } else {
+        for _ in 0..<(outputs * inputs / 256) {
+            var block = [UInt8](repeating: 0, count: 210)
+            for i in 0..<192 { block[i] = UInt8((random.next() + 1) * 127.9) }
+            for i in 0..<16 { block[192 + i] = UInt8(bitPattern: Int8(random.next() * 100)) }
+            let d = Float16(0.0004).bitPattern
+            block[208] = UInt8(d & 255)
+            block[209] = UInt8(d >> 8)
+            bytes += block
+        }
     }
-    let file = try matrixFile(.q6_K, inputs: inputs, outputs: outputs, bytes: bytes)
-    let values = unpack(.q6_K, bytes)
+    let file = try matrixFile(type, inputs: inputs, outputs: outputs, bytes: bytes)
+    let values = unpack(type, bytes)
     return (file, stride(from: 0, to: values.count, by: inputs).map { Array(values[$0..<($0 + inputs)]) })
+}
+
+/// The upper halves of floats, as a file holds BF16.
+private func bf16Bytes(_ values: [Float]) -> [UInt8] {
+    values.flatMap { [UInt8(truncatingIfNeeded: $0.bitPattern >> 16), UInt8(truncatingIfNeeded: $0.bitPattern >> 24)] }
 }
 
 /// The turn, in plain Swift.
@@ -50,9 +60,10 @@ private func reduced(_ row: [Float]) -> (scales: [Float], negative: [Bool]) {
     return (scales, row.map { $0 < 0 })
 }
 
-@Test func quickHeadBuildAndGuessMatchPlainSwift() throws {
+@Test(arguments: [TensorType.q6_K, .bf16])
+func quickHeadBuildAndGuessMatchPlainSwift(type: TensorType) throws {
     let inputs = 1024, outputs = 1000  // Not a multiple of 32: the last brick is part full.
-    let (file, rows) = try madeUpTable(inputs: inputs, outputs: outputs)
+    let (file, rows) = try madeUpTable(type, inputs: inputs, outputs: outputs)
     let gpu = try GPU()
     let weights = try WeightMatrix(gpu: gpu, file: file, name: "w")
     let head = try QuickHead(gpu: gpu, weights: weights)
@@ -138,4 +149,46 @@ private func reduced(_ row: [Float]) -> (scales: [Float], negative: [Bool]) {
     let noted = gpu.stopCollecting()
     #expect(noted.map { ObjectIdentifier($0) }.sorted() == head.buffers.map { ObjectIdentifier($0) }.sorted(),
             "noted \(noted.map(\.length)), the head's \(head.buffers.map(\.length))")
+}
+
+/// BF16 has a float's range and the reduced table's scales are halves: a value beyond them must not become infinity
+/// there, and the exact rows must take it as it is.
+@Test func quickHeadTakesBF16ValuesBeyondAHalf() throws {
+    let inputs = 1024, outputs = 1000, huge = 123
+    var random = SeededFloats(state: 3)
+    var rows = (0..<outputs).map { _ in random.floats(inputs) }
+    rows[huge] = (0..<inputs).map { $0 % 2 == 0 ? 0x1p24 : -0x1p24 }
+    let file = try matrixFile(.bf16, inputs: inputs, outputs: outputs, bytes: rows.flatMap(bf16Bytes))
+    let gpu = try GPU()
+    let head = try QuickHead(gpu: gpu, weights: WeightMatrix(gpu: gpu, file: file, name: "w"))
+
+    let bytes = head.tableContents, blocks = inputs / 256, blockBytes = 64 + 1024
+    let scales = (0..<outputs).flatMap { t in
+        (0..<blocks).map { b in
+            Float(bytes.loadUnaligned(fromByteOffset: (t / 32 * blocks + b) * blockBytes + 2 * (t % 32), as: Float16.self))
+        }
+    }
+    #expect(scales.allSatisfy { $0.isFinite })
+
+    // A state along the huge row, so that it is the best by far.
+    let state = rows[huge].map { $0 * 0x1p-24 }
+    let stream = try CommandStream(gpu: gpu)
+    let buffer = try floatBuffer(gpu, state)
+    _ = try stream.run { try head.encode($0, state: buffer, offset: 0) }
+    #expect(head.approximateScores.allSatisfy { $0.isFinite })
+    #expect(head.pick == huge)
+    #expect(head.pickScore == Float(inputs) * 0x1p24)
+}
+
+/// Q6_K and BF16, in rows of a multiple of 1,024 weights.
+@Test(arguments: [(TensorType.q6_K, 1024, true), (.bf16, 1024, true), (.bf16, 2560, false), (.q6_K, 256, false),
+                  (.q8_0, 1024, false), (.f32, 1024, false)])
+func quickHeadSaysWhatItTakes(type: TensorType, inputs: Int, taken: Bool) throws {
+    let outputs = 64
+    let bytes = [UInt8](repeating: 0, count: inputs / type.blockElements * type.blockBytes * outputs)
+    let file = try matrixFile(type, inputs: inputs, outputs: outputs, bytes: bytes)
+    let gpu = try GPU()
+    let weights = try WeightMatrix(gpu: gpu, file: file, name: "w")
+    #expect(QuickHead.takes(weights) == taken)
+    if !taken { #expect(throws: MatMulError.self) { _ = try QuickHead(gpu: gpu, weights: weights) } }
 }

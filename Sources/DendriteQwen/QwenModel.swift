@@ -120,7 +120,7 @@ public final class QwenModel {
         let mapped = try Self.layerBuffer(gpu: gpu, file: file, layers: 0..<configuration.layers)
         self.mapped = mapped
 
-        let workspace = try LayerWorkspace(gpu: gpu, width: configuration.width,
+        let workspace = try LayerWorkspace(gpu: gpu, heads: configuration.heads, width: configuration.width,
                                            feedForwardWidth: configuration.feedForwardWidth, maxRows: maxRows)
         matmul = workspace.matmul
         let deltaNet = try DeltaNetWorkspace(shared: workspace)
@@ -148,7 +148,8 @@ public final class QwenModel {
             self.guessing = try GuessingLayer(
                 gpu: gpu, file: file, workspace: attention, configuration: configuration,
                 mapped: Self.layerBuffer(gpu: gpu, file: file, layers: index..<index + 1),
-                quickOver: guessing == .quick ? output.weights : nil)
+                // A table the quick head cannot reduce is scored whole.
+                quickOver: guessing == .quick && QuickHead.takes(output.weights) ? output.weights : nil)
         } else {
             self.guessing = nil
         }
@@ -298,6 +299,10 @@ public final class QwenModel {
 
     /// Whether the model was made with guessing.
     public var canGuess: Bool { guessing != nil }
+
+    /// What a guess is scored with, or nil without guessing: `.full` also where `.quick` was asked for and the output
+    /// table cannot be reduced.
+    public var guessingHead: GuessingHead? { guessing.map { $0.quick == nil ? .full : .quick } }
 
     /// Up to `count` guesses for what follows `token`, the last picked token, which the model has not read yet: each is
     /// the guessing layer's best for the one before it. Changes nothing a later step or draft can see. Fewer come back

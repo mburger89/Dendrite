@@ -8,6 +8,9 @@ import Metal
 /// The GPU is not given the table, which would then be wired whole (675 MB of the 27B model) for a row or a few of
 /// each step. The CPU copies the rows of the step's tokens, as they are packed in the file, and the GPU unpacks them.
 final class Embedding {
+    /// The types of a word table that the kernel unpacks.
+    static let types: Set<TensorType> = [.f32, .q8_0, .q4_K, .q6_K, .iq4_XS]
+
     private let pipeline: any MTLComputePipelineState
     private let copy: any MTLComputePipelineState
     private let file: GGUFFile
@@ -22,6 +25,9 @@ final class Embedding {
 
     init(gpu: GPU, file: GGUFFile, width: Int, maxRows: Int) throws {
         let info = try file.tensor("token_embd.weight")
+        guard Self.types.contains(info.type) else {
+            throw QwenError.unsupportedType(tensor: info.name, type: info.type)
+        }
         let library = try KernelLibrary(gpu: gpu, sources: ["unpack.h.metal", "embedding.metal"],
                                         bundle: OpsKernels.bundle)
         pipeline = try library.pipeline("embed_rows", constants: [0: Int32(info.type.rawValue)])

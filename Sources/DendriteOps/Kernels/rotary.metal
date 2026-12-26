@@ -1,5 +1,6 @@
 // Norm, rotary positions and storing, one head per threadgroup. A threadgroup is one simdgroup of 32 threads; thread
 // `lane` holds elements lane, lane + 32, ... so both halves of a rotated pair (i and i + 32) are in one thread.
+// The heads of a row are numbered: DNR_QUERY_HEADS of queries, then 4 of keys and 4 of values.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -10,6 +11,9 @@ struct PrepareParameters {
     uint rows;
     uint first_head;
 };
+
+constant constexpr uint QUERY_HEADS = DNR_QUERY_HEADS;
+constant constexpr uint PER_KV = QUERY_HEADS / 4;    // query heads that read each key/value head
 
 kernel void prepare_qkv(const device float* qg [[buffer(0)]],
                         const device float* k [[buffer(1)]],
@@ -28,16 +32,17 @@ kernel void prepare_qkv(const device float* qg [[buffer(0)]],
     const uint row = group.y;
     const uint token = p.position + row;
 
-    if (head >= 28) {  // Values are only stored.
-        const uint kv = head - 28;
+    if (head >= QUERY_HEADS + 4) {  // Values are only stored.
+        const uint kv = head - (QUERY_HEADS + 4);
         const device float* from = v + row * 1024 + kv * 256;
         device half* to = value_cache + (kv * p.capacity + token) * 256;
         for (uint j = 0; j < 8; j++) to[lane + 32 * j] = half(from[lane + 32 * j]);
         return;
     }
 
-    const bool is_query = head < 24;
-    const device float* from = is_query ? qg + row * 12288 + head * 512 : k + row * 1024 + (head - 24) * 256;
+    const bool is_query = head < QUERY_HEADS;
+    const device float* from = is_query ? qg + row * QUERY_HEADS * 512 + head * 512
+                                        : k + row * 1024 + (head - QUERY_HEADS) * 256;
     const device float* weight = is_query ? query_weight : key_weight;
     float x[8];
     float squares = 0;
@@ -54,11 +59,11 @@ kernel void prepare_qkv(const device float* qg [[buffer(0)]],
     x[1] = first * turn.y + x[1] * turn.x;
 
     if (is_query) {
-        // [kv head][row][6 heads]: the order attention reads them in.
-        device float* to = queries + ((head / 6 * p.rows + row) * 6 + head % 6) * 256;
+        // [kv head][row][PER_KV heads]: the order attention reads them in.
+        device float* to = queries + ((head / PER_KV * p.rows + row) * PER_KV + head % PER_KV) * 256;
         for (uint j = 0; j < 8; j++) to[lane + 32 * j] = x[j];
     } else {
-        device half* to = key_cache + ((head - 24) * p.capacity + token) * 256;
+        device half* to = key_cache + ((head - QUERY_HEADS) * p.capacity + token) * 256;
         for (uint j = 0; j < 8; j++) to[lane + 32 * j] = half(x[j]);
     }
 }

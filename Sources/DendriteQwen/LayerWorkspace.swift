@@ -6,6 +6,7 @@ import Metal
 /// run at once, so one serves all of them, and the buffers that only one kind writes lie in the same memory as the
 /// other kind's.
 public final class LayerWorkspace {
+    public let heads: HeadCounts
     public let width: Int
     public let feedForwardWidth: Int
     public let maxRows: Int
@@ -23,8 +24,9 @@ public final class LayerWorkspace {
     /// `alpha` and `beta`, or the raw keys and values.
     let smallFirst, smallSecond: any MTLBuffer
 
-    public init(gpu: GPU, width: Int, feedForwardWidth: Int, maxRows: Int = 512) throws {
+    public init(gpu: GPU, heads: HeadCounts, width: Int, feedForwardWidth: Int, maxRows: Int = 512) throws {
         self.gpu = gpu
+        self.heads = heads
         self.width = width
         self.feedForwardWidth = feedForwardWidth
         self.maxRows = maxRows
@@ -42,12 +44,12 @@ public final class LayerWorkspace {
         ffnGate = try rows(feedForwardWidth)
         ffnUp = try rows(feedForwardWidth)
         ffnSwiglu = try rows(feedForwardWidth)
-        projections = try rows(max(DeltaNetShape.channels,
-                                   AttentionWorkspace.heads * AttentionWorkspace.headWidth * 2))
-        second = try gpu.buffer(bytes: max(maxRows * DeltaNetShape.outputs * MemoryLayout<Float>.stride,
-                                           Attention.queryBytes(rows: maxRows)))
-        third = try rows(max(DeltaNetShape.outputs, AttentionWorkspace.heads * AttentionWorkspace.headWidth))
-        smallFirst = try rows(max(DeltaNetShape.valueHeads, AttentionWorkspace.keyWidth))
-        smallSecond = try rows(max(DeltaNetShape.valueHeads, AttentionWorkspace.keyWidth))
+        let delta = DeltaNetShape(heads), queryWidth = heads.query * AttentionWorkspace.headWidth
+        projections = try rows(max(delta.channels, queryWidth * 2))
+        second = try gpu.buffer(bytes: max(maxRows * delta.outputs * MemoryLayout<Float>.stride,
+                                           Attention.queryBytes(rows: maxRows, heads: heads)))
+        third = try rows(max(delta.outputs, queryWidth))
+        smallFirst = try rows(max(delta.valueHeads, AttentionWorkspace.keyWidth))
+        smallSecond = try rows(max(delta.valueHeads, AttentionWorkspace.keyWidth))
     }
 }

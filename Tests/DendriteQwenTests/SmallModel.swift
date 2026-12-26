@@ -1,8 +1,9 @@
 import Accelerate
 import Foundation
 import DendriteGGUF
+import DendriteOps
 
-/// A GGUF file with one attention layer of the model's head sizes but a narrow width, filled with random Float32, and
+/// A GGUF file with one attention layer of a model's head sizes but a narrow width, filled with random Float32, and
 /// the same layer computed in plain Swift.
 struct SmallModel {
     static let width = 64, feedForward = 96, index = 3
@@ -10,7 +11,7 @@ struct SmallModel {
     /// Name to (shape as GGUF stores it, values). A matrix is [outputs][inputs] in memory.
     private(set) var tensors: [String: (shape: [Int], values: [Float])] = [:]
 
-    private init(tensors: [String: (shape: [Int], values: [Float])]) { self.tensors = tensors }
+    let heads: HeadCounts
 
     /// The attention layer of the made-up model's guessing layer, for the plain computation of a guess.
     init(guessingLayerOf tiny: TinyModel) {
@@ -19,13 +20,16 @@ struct SmallModel {
             let short = String(name.dropFirst("blk.3.".count).dropLast(".weight".count))
             tensors[short] = (tensor.shape, tiny.values(name))
         }
-        self.init(tensors: tensors)
+        self.tensors = tensors
+        heads = tiny.heads
     }
 
     /// Written into the file's metadata when set.
     var rotaryBase: Float?
 
-    init(seed: UInt64) {
+    init(seed: UInt64, heads: HeadCounts = .qwen27B) {
+        self.heads = heads
+        let queries = heads.query * 256
         var state = seed
         func add(_ name: String, _ shape: [Int], scale: Float) {
             let values = (0..<shape.reduce(1, *)).map { _ in
@@ -37,10 +41,10 @@ struct SmallModel {
         let w = Self.width, ff = Self.feedForward
         for name in ["attn_norm", "post_attention_norm"] { add(name, [w], scale: 2) }
         for name in ["attn_q_norm", "attn_k_norm"] { add(name, [256], scale: 2) }
-        add("attn_q", [w, 12288], scale: 0.6)
+        add("attn_q", [w, 2 * queries], scale: 0.6)
         add("attn_k", [w, 1024], scale: 0.6)
         add("attn_v", [w, 1024], scale: 0.3)
-        add("attn_output", [6144, w], scale: 0.05)
+        add("attn_output", [queries, w], scale: 0.05)
         add("ffn_gate", [w, ff], scale: 0.3)
         add("ffn_up", [w, ff], scale: 0.3)
         add("ffn_down", [ff, w], scale: 0.2)
@@ -107,10 +111,10 @@ struct SmallModel {
             state.values[h] += v[h * 256..<(h + 1) * 256].map { Float(Float16($0)) }
         }
         var gated: [Float] = []
-        for h in 0..<24 {
+        for h in 0..<heads.query {
             let normed = Reference.norm(Array(qg[h * 512..<h * 512 + 256]), values("attn_q_norm"))
             let out = Reference.attention(query: Reference.rotate(normed, position: position),
-                                          keys: state.keys[h / 6], values: state.values[h / 6],
+                                          keys: state.keys[h / (heads.query / 4)], values: state.values[h / (heads.query / 4)],
                                           capacity: position + 1, kvHead: 0, visible: position + 1)
             gated += (0..<256).map { out[$0] / (1 + exp(-qg[h * 512 + 256 + $0])) }
         }

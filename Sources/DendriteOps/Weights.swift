@@ -44,8 +44,11 @@ public struct WeightMatrix {
         let info = try file.tensor(name)
         guard info.shape.count == 2 else { throw MatMulError.notAMatrix(name) }
         switch info.type {
-        case .f32, .iq4_XS, .q5_K, .q6_K: break
+        case .f32, .bf16, .q8_0, .q4_K, .q5_K, .q6_K, .iq4_XS: break
         default: throw MatMulError.unsupportedType(info.type)
+        }
+        guard info.shape[0] % info.type.blockElements == 0 else {
+            throw MatMulError.badArguments("the rows of \(name) are not whole blocks")
         }
         self.name = name
         self.file = file

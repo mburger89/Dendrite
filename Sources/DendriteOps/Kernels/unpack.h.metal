@@ -1,11 +1,11 @@
-// The block layouts of the three packed weight types, and how to turn them back into numbers.
+// The block layouts of the packed weight types, and how to turn them back into numbers.
 // This file is put in front of every matrix kernel file when it is compiled.
 //
-// A matrix is stored output row after output row; each row is inputs/256 blocks. A buffer offset is at least
-// 2-byte aligned, which is all these structs need.
+// A matrix is stored output row after output row; each row is inputs/256 blocks (inputs/32 of Q8_0, and BF16 is not
+// packed). A buffer offset is at least 2-byte aligned, which is all these structs need.
 //
 // Every value below is bit-exact to llama.cpp's: the products of a block's scales fit a float exactly, and only
-// Q5_K's subtraction rounds, once.
+// the subtraction of Q4_K and Q5_K rounds, once.
 #ifndef DENDRITE_UNPACK
 #define DENDRITE_UNPACK
 #include <metal_stdlib>
@@ -70,13 +70,17 @@ struct dnr_q5_block {
 };
 static_assert(sizeof(dnr_q5_block) == 176, "Q5_K block");
 
-// (scale, minimum) of the 32 weights j.
-static inline uint2 dnr_q5_scale_min(device const dnr_q5_block &block, uint j) {
+// (scale, minimum) of the 32 weights j, from the 12 bytes in which Q4_K and Q5_K pack eight of each.
+static inline uint2 dnr_scale_min(device const uchar *scales, uint j) {
     if (j < 4) {
-        return uint2(block.scales[j] & 63, block.scales[j + 4] & 63);
+        return uint2(scales[j] & 63, scales[j + 4] & 63);
     }
-    uint low = block.scales[j + 4];
-    return uint2((low & 15) | ((block.scales[j - 4] >> 6) << 4), (low >> 4) | ((block.scales[j] >> 6) << 4));
+    uint low = scales[j + 4];
+    return uint2((low & 15) | ((scales[j - 4] >> 6) << 4), (low >> 4) | ((scales[j] >> 6) << 4));
+}
+
+static inline uint2 dnr_q5_scale_min(device const dnr_q5_block &block, uint j) {
+    return dnr_scale_min(block.scales, j);
 }
 
 static inline uint dnr_q5_q(device const dnr_q5_block &block, uint i) {
@@ -94,6 +98,56 @@ static inline void dnr_q5_unpack(device const dnr_q5_block &block, thread float 
             w[32 * j + l] = d * float(sm.x) * float(dnr_q5_q(block, 32 * j + l)) - dmin * float(sm.y);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------- Q4_K
+// 256 weights in 144 bytes: as Q5_K without the fifth bit. Group g takes qs[32g .. 32g+31]; weight 64g + l is its low
+// nibble and weight 64g + 32 + l its high one. w = d * scale * q - dmin * minimum, with q from 0 to 15.
+struct dnr_q4_block {
+    ushort d;
+    ushort dmin;
+    uchar scales[12];
+    uchar qs[128];
+};
+static_assert(sizeof(dnr_q4_block) == 144, "Q4_K block");
+
+static inline uint2 dnr_q4_scale_min(device const dnr_q4_block &block, uint j) {
+    return dnr_scale_min(block.scales, j);
+}
+
+static inline void dnr_q4_unpack(device const dnr_q4_block &block, thread float *w) {
+    float d = dnr_half(block.d), dmin = dnr_half(block.dmin);
+    for (uint j = 0; j < 8; j++) {
+        uint2 sm = dnr_q4_scale_min(block, j);
+        for (uint l = 0; l < 32; l++) {
+            uint q = (uint(block.qs[32 * (j / 2) + l]) >> (4 * (j & 1))) & 15;
+            w[32 * j + l] = d * float(sm.x) * float(q) - dmin * float(sm.y);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- Q8_0
+// 32 weights in 34 bytes: a scale and 32 signed bytes, w = d * q. A block starts on any even byte.
+struct dnr_q8_block {
+    ushort d;
+    char qs[32];
+};
+static_assert(sizeof(dnr_q8_block) == 34, "Q8_0 block");
+
+static inline void dnr_q8_unpack(device const dnr_q8_block &block, thread float *w) {
+    float d = dnr_half(block.d);
+    for (uint i = 0; i < 32; i++) w[i] = d * float(block.qs[i]);
+}
+
+// ---------------------------------------------------------------------------------------------- BF16
+// A BF16 value is the upper half of a float, so it has a float's range, far beyond a half's.
+static inline float dnr_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+// Four BF16 weights: each is the upper half of a float.
+static inline float4 dnr_row_bf16(device const packed_ushort4 *w) {
+    return as_type<float4>(uint4(ushort4(*w)) << 16);
 }
 
 // ---------------------------------------------------------------------------------------------- Q6_K

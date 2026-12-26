@@ -20,12 +20,15 @@ private final class StubbornModel: SteppedModel {
     private(set) var settled: [[Int32]] = []
     private var rows: [Int32] = []
     private let promptTokens = 2
+    /// The time this model's work has taken: each step a millisecond, whatever its rows, and nothing else any.
+    private(set) var time = ContinuousClock().now
 
     init(guesses: [Int32]) { self.guesses = guesses }
 
     func reset() { position = 0 }
 
     func step(_ tokens: [Int32], scores: ScoredRows) throws -> Step {
+        time += .milliseconds(1)
         position += tokens.count
         rows = tokens
         let scored = switch scores {
@@ -50,6 +53,15 @@ private final class StubbornModel: SteppedModel {
     func settle() throws { settled.append(rows) }
 }
 
+/// A clock that goes on a millisecond each time it is read, for a model that keeps no time of its own.
+private func countingClock() -> () -> ContinuousClock.Instant {
+    var time = ContinuousClock().now
+    return {
+        time += .milliseconds(1)
+        return time
+    }
+}
+
 private let small = TinyModel(seed: 5, guessing: true)
 
 /// Following a given text, which is how both engines of the speed comparison are made to do the same work.
@@ -60,8 +72,11 @@ private let small = TinyModel(seed: 5, guessing: true)
     private func write(_ writer: FollowingWriter, _ model: some SteppedModel, prompt: [Int32],
                        settings: SamplerSettings, given: [Int32]?, limit: Int = 24,
                        endOfText: Set<Int32> = []) throws -> FollowedReply {
-        try writer.write(model, prompt: prompt, settings: settings, limit: limit, given: given,
-                         bytes: { _ in [97] }, endOfText: endOfText)
+        // Never the machine's time: the planner would take other counts from one run to the next, and a busy machine
+        // could keep it below a count a test expects.
+        if let model = model as? StubbornModel { writer.now = { model.time } } else { writer.now = countingClock() }
+        return try writer.write(model, prompt: prompt, settings: settings, limit: limit, given: given,
+                                bytes: { _ in [97] }, endOfText: endOfText)
     }
 
     @Test func aRightGuessIsOneOfTheGivenTextNotOfTheModel() throws {
@@ -123,11 +138,12 @@ private let small = TinyModel(seed: 5, guessing: true)
         #expect(ours.topTokens == theirs.topTokens)
     }
 
-    @Test func aWriterThatAsksForAtMostFourGuessesMakesNoMore() throws {
+    /// Rounds that cost the same whatever their size take the planner to the most it may ask for, and no further.
+    @Test(arguments: [0, 1, 4, 7]) func aWriterAsksForAsManyGuessesAsItMayAndNoMore(atMost: Int) throws {
         let given = [Int32](repeating: 1, count: 80)
-        let writer = FollowingWriter(guessing: true, atMost: 4)
+        let writer = FollowingWriter(guessing: true, atMost: atMost)
         let reply = try write(writer, StubbornModel(guesses: given), prompt: [7, 8], settings: greedy, given: given,
                               limit: 80)
-        #expect(reply.rounds.map(\.guesses).max() == 4)
+        #expect(reply.rounds.map(\.guesses).max() == atMost)
     }
 }

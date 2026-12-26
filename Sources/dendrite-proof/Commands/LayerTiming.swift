@@ -41,7 +41,8 @@ enum LayerTiming: ProofCommand {
         let gpu = try GPU()
         let stream = try CommandStream(gpu: gpu)
         let file = try GGUFFile(url: URL(fileURLWithPath: model))
-        let layer = try DeltaNetLayer(gpu: gpu, file: file, index: 0, maxGuesses: guesses)
+        let layer = try DeltaNetLayer(gpu: gpu, file: file, index: 0, heads: QwenConfiguration(file: file).heads,
+                                      maxGuesses: guesses)
         layer.path = chosen
         let width = layer.workspace.width
         let bytes = layer.workspace.maxRows * width * 4

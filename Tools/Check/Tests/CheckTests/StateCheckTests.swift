@@ -39,7 +39,7 @@ import Testing
 
     @Test func theStateLeftBehindIsAccepted() throws {
         defer { try? FileManager.default.removeItem(at: root) }
-        try checkState(second(), after: [first()])
+        try checkState(second(), after: [first()], guessingLayer: 64)
     }
 
     @Test(arguments: ["keys", "conv", "recurrent"])
@@ -51,6 +51,6 @@ import Testing
         case "conv": try second(conv: [1, 2, 3])
         default: try second(recurrent: [5, 7])
         }
-        #expect(throws: CheckError.self) { try checkState(saved, after: [before]) }
+        #expect(throws: CheckError.self) { try checkState(saved, after: [before], guessingLayer: 64) }
     }
 }

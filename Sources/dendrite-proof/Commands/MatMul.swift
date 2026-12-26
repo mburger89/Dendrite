@@ -1,6 +1,7 @@
 import DendriteGGUF
 import DendriteMetal
 import DendriteOps
+import DendriteQwen
 import Foundation
 import Metal
 
@@ -37,7 +38,7 @@ enum MatMulCommand: ProofCommand {
 
         let names: [String]
         if arguments.contains("--all") {
-            names = proofMatrices(file)
+            names = try proofMatrices(file)
         } else if let one = try option("tensor", in: arguments) {
             names = [one]
         } else {
@@ -81,12 +82,18 @@ enum MatMulCommand: ProofCommand {
         }
     }
 
-    /// Every packed matrix of the first delta-net layer, the first attention layer, the MTP layer and the output table.
-    private static func proofMatrices(_ file: GGUFFile) -> [String] {
-        file.tensors.values.filter { info in
-            info.shape.count == 2 && [.iq4_XS, .q5_K, .q6_K].contains(info.type)
-                && ["blk.0.", "blk.3.", "blk.64.", "output."].contains { info.name.hasPrefix($0) }
+    /// Every matrix but the Float32 ones of the first delta-net layer, the first attention layer, the guessing (MTP)
+    /// layer where the file has one, and the output table.
+    static func proofMatrices(_ file: GGUFFile) throws -> [String] {
+        let model = try QwenConfiguration(file: file)
+        // The guessing layer comes after the model's own, so its index is their number.
+        let prefixes = [0, model.attentionInterval - 1, model.layers].map { "blk.\($0)." }
+        let names = file.tensors.values.filter { info in
+            info.shape.count == 2 && [.bf16, .q8_0, .q4_K, .q5_K, .q6_K, .iq4_XS].contains(info.type)
+                && (prefixes.contains { info.name.hasPrefix($0) } || info.name == model.outputTensor)
         }.map(\.name).sorted()
+        guard !names.isEmpty else { throw ProofFailure("--all found no matrix to time in this file") }
+        return names
     }
 
     private static func number(_ text: String, _ flag: String) throws -> Int {

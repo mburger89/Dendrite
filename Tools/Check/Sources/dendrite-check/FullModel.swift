@@ -12,13 +12,26 @@ final class FullModel {
 
     let model: OpaquePointer
     let vocabSize: Int
-    let width = 5120
+    let width: Int
+    /// The sizes of the loaded model.
+    let shape: ModelShape
     let target: OpaquePointer
-    let drafter: OpaquePointer
+    /// The second context, for a file with a guessing layer that was not asked to leave it alone.
+    private let drafting: (context: OpaquePointer, batch: OpaquePointer)?
     private let targetBatch: OpaquePointer
-    private let drafterBatch: OpaquePointer
 
-    init(path: String, microBatch: UInt32, hostStates: Bool,
+    var guessing: Bool { drafting != nil }
+    var layers: Int { shape.layers }
+
+    func drafter() throws -> OpaquePointer { try draftingParts().context }
+
+    private func draftingParts() throws -> (context: OpaquePointer, batch: OpaquePointer) {
+        _ = try shape.requiredGuessingLayer()
+        return try require(drafting, "the model was opened without guessing, so it cannot be asked to guess")
+    }
+
+    /// `guessing`: nil sets it up as the file has it; true is an error for a file that has no guessing layer.
+    init(path: String, microBatch: UInt32, hostStates: Bool, guessing asked: Bool? = nil,
          rollbackSnapshots: UInt32 = FullModel.rollbackSnapshots,
          callback: ggml_backend_sched_eval_callback? = nil, targetData: UnsafeMutableRawPointer? = nil,
          drafterData: UnsafeMutableRawPointer? = nil) throws {
@@ -34,14 +47,27 @@ final class FullModel {
                   let text else { return }
             fputs(text, stderr)
         }, nil)
+        // The header alone says whether there is a layer to load, and refuses a guess before anything is.
+        let guessing = try ModelShape(path: path).guesses(asked: asked)
         llama_backend_init()
 
         var modelParams = llama_model_default_params()
         modelParams.n_gpu_layers = 999
         modelParams.load_mode = LLAMA_LOAD_MODE_MMAP
-        modelParams.load_mtp = true
+        modelParams.load_mtp = guessing
         model = try require(llama_model_load_from_file(path, modelParams), "could not load the model")
         vocabSize = Int(llama_vocab_n_tokens(llama_model_get_vocab(model)))
+        let loaded = model
+        shape = try ModelShape { key in
+            var buffer = [CChar](repeating: 0, count: 64)
+            guard llama_model_meta_val_str(loaded, key, &buffer, buffer.count) >= 0 else { return nil }
+            return Int(String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
+        }
+        width = Int(llama_model_n_embd(model))
+        guard width == shape.width, Int(llama_model_n_layer(model)) == shape.layers else {
+            throw CheckError("llama.cpp loaded \(llama_model_n_layer(model)) layers of width \(width), "
+                + "not the \(shape.layers) of width \(shape.width) the header names")
+        }
 
         var params = llama_context_default_params()
         params.n_ctx = Self.contextLength
@@ -59,16 +85,20 @@ final class FullModel {
         params.cb_eval_user_data = targetData
         target = try require(llama_init_from_model(model, params), "could not create the context")
 
+        targetBatch = try require(llama_batch_ext_init(target), "no batch")
+        guard guessing else {
+            drafting = nil
+            return
+        }
+
         params.ctx_type = LLAMA_CONTEXT_TYPE_MTP
         params.ctx_other = target
         params.n_rs_seq = 0
         params.n_seq_max = 1
         params.n_ubatch = llama_n_ubatch(target)
         params.cb_eval_user_data = drafterData
-        drafter = try require(llama_init_from_model(model, params), "could not create the MTP context")
-
-        targetBatch = try require(llama_batch_ext_init(target), "no batch")
-        drafterBatch = try require(llama_batch_ext_init(drafter), "no batch")
+        let drafter = try require(llama_init_from_model(model, params), "could not create the MTP context")
+        drafting = (drafter, try require(llama_batch_ext_init(drafter), "no batch"))
 
         llama_set_embeddings_nextn(target, true, false)
         llama_set_embeddings_nextn(drafter, true, true)
@@ -77,9 +107,11 @@ final class FullModel {
     }
 
     deinit {
-        llama_batch_ext_free(drafterBatch)
         llama_batch_ext_free(targetBatch)
-        llama_free(drafter)
+        if let drafting {
+            llama_batch_ext_free(drafting.batch)
+            llama_free(drafting.context)
+        }
         llama_free(target)
         llama_model_free(model)
         llama_backend_free()
@@ -103,7 +135,7 @@ final class FullModel {
 
     func clear() {
         llama_memory_clear(llama_get_memory(target), true)
-        llama_memory_clear(llama_get_memory(drafter), true)
+        if let drafting { llama_memory_clear(llama_get_memory(drafting.context), true) }
     }
 
     /// Drops the model's positions from `position` on; false when it cannot go back that far.
@@ -127,6 +159,7 @@ final class FullModel {
 
     /// Runs the MTP context over `tokens`, each with the model's hidden state of the token before it.
     func draft(_ tokens: [llama_token], states: [[Float]], at position: Int, scores: Bool = true) throws {
+        let (drafter, drafterBatch) = try draftingParts()
         llama_batch_ext_clear(drafterBatch)
         var flat = states.flatMap { $0 }
         try flat.withUnsafeMutableBufferPointer { rows in

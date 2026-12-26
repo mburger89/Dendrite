@@ -61,9 +61,11 @@ private func check(_ file: GGUFFile, _ name: String, rows: [Int], label: String,
 /// The widths of the model's matrices, and widths where the threads' shares of a row come out uneven (one, three and
 /// thirteen blocks) or even (twelve).
 /// F32 rows come in any width.
-private let shapes: [(TensorType, Int)] = [TensorType.iq4_XS, .q5_K, .q6_K, .f32].flatMap { type in
-    [256, 768, 3072, 3328, 5120, 6144, 17408].map { (type, $0) }
-} + [4, 64, 100, 300].map { (TensorType.f32, $0) }
+private let shapes: [(TensorType, Int)] = [TensorType.iq4_XS, .q5_K, .q6_K, .q4_K, .q8_0, .bf16, .f32].flatMap { type in
+    [256, 768, 2560, 3072, 3328, 4096, 5120, 6144, 17408].map { (type, $0) }
+} + [4, 64, 100, 300].flatMap { [(TensorType.f32, $0), (.bf16, $0)] }
+    // Q8_0's blocks are 32 weights, so a row need not be a multiple of 256.
+    + [32, 96, 288, 1056].map { (TensorType.q8_0, $0) }
 
 @Test(arguments: shapes)
 func randomWeightsMatchTheReference(type: TensorType, inputs: Int) throws {
@@ -75,6 +77,18 @@ func randomWeightsMatchTheReference(type: TensorType, inputs: Int) throws {
     try check(file, "w", rows: inputs <= 768 ? allRows + moreRows : allRows, label: "\(type) K=\(inputs)")
 }
 
+/// A file without `output.weight` scores with its word table. No other tensor has a stand-in: one that is missing
+/// fails the test that asks for it.
+private func standIn(_ name: String, among tensors: Set<String>) -> String {
+    name == "output.weight" && !tensors.contains(name) ? "token_embd.weight" : name
+}
+
+@Test func onlyTheOutputTableHasAStandIn() {
+    #expect(standIn("output.weight", among: []) == "token_embd.weight")
+    #expect(standIn("output.weight", among: ["output.weight"]) == "output.weight")
+    #expect(standIn("blk.0.ssm_alpha.weight", among: ["token_embd.weight"]) == "blk.0.ssm_alpha.weight")
+}
+
 /// The first `limit` output rows of real matrices, so that the reference stays quick.
 @Test(.enabled(if: modelPath != nil), arguments: [
     ("blk.0.ssm_alpha.weight", 48), ("blk.0.attn_gate.weight", 96), ("blk.0.attn_qkv.weight", 96),
@@ -82,7 +96,7 @@ func randomWeightsMatchTheReference(type: TensorType, inputs: Int) throws {
 ])
 func realWeightsMatchTheReference(name: String, limit: Int) throws {
     let model = try GGUFFile(url: URL(fileURLWithPath: modelPath ?? ""))
-    let info = try model.tensor(name)
+    let info = try model.tensor(standIn(name, among: Set(model.tensors.keys)))
     let inputs = info.shape[0], outputs = min(limit, info.shape[1])
     let bytes = model.withBytes(of: info) { Array($0.prefix(inputs / info.type.blockElements * info.type.blockBytes * outputs)) }
     let file = try matrixFile(info.type, inputs: inputs, outputs: outputs, bytes: bytes)
@@ -96,13 +110,53 @@ func aMappedMatrixOfTheModelMatches() throws {
     try check(model, "blk.3.attn_k.weight", rows: [1, 5], label: "mapped attn_k")
 }
 
+/// The whole output table, mapped where it lies in the file, some gigabytes of it for BF16. Its first and last rows
+/// are compared with the reference: all of them would take the reference far too long.
+@Test(.enabled(if: modelPath != nil))
+func theWholeOutputTableMultipliesMapped() throws {
+    let model = try GGUFFile(url: URL(fileURLWithPath: modelPath ?? ""))
+    let name = standIn("output.weight", among: Set(model.tensors.keys))
+    let info = try model.tensor(name)
+    let gpu = try GPU()
+    let matmul = try MatMul(gpu: gpu)
+    let w = try WeightMatrix(gpu: gpu, file: model, name: name)
+    let kept = 40, rows = 5
+    let x = activations(rows: rows, inputs: w.inputs, seed: 7)
+    let ends = [0, w.outputs - kept].map { first in
+        let bytes = model.withBytes(of: info) { Array($0[first * w.rowBytes..<(first + kept) * w.rowBytes]) }
+        return multiply(unpack(info.type, bytes), inputs: w.inputs, x, rows: rows)
+    }
+    for path in testedPaths {
+        for count in [1, rows] {
+            let y = try run(matmul, gpu, w, x, rows: count, path: path)
+            for (end, first) in [0, w.outputs - kept].enumerated() {
+                let ours = (0..<count).flatMap { y[$0 * w.outputs + first..<$0 * w.outputs + first + kept] }
+                let error = worstRowError(ours, Array(ends[end].prefix(count * kept)), outputs: kept)
+                #expect(error <= 1e-3, "\(name) from row \(first), \(path.rawValue), \(count) rows: \(error)")
+            }
+        }
+    }
+}
+
 /// Buffers need only start on 4 bytes, so offsets that are 4 modulo 16 have to work too.
-@Test(arguments: [TensorType.iq4_XS, .q5_K, .q6_K, .f32])
+@Test(arguments: [TensorType.iq4_XS, .q5_K, .q6_K, .q4_K, .q8_0, .bf16, .f32])
 func offsetsOfFourBytesModuloSixteen(type: TensorType) throws {
     var random = Random(11)
     let file = try matrixFile(type, inputs: 768, outputs: 49,
                               bytes: randomBytes(type, elements: 768 * 49, using: &random))
     try check(file, "w", rows: [1, 2, 5, 9, 33, 129], label: "\(type), offsets 68", skip: 17)
+}
+
+/// A tensor of a GGUF file may start at any multiple of 32 bytes, so a mapped matrix starts anywhere in its page.
+@Test(arguments: [(TensorType.q4_K, 2560), (.q8_0, 288), (.bf16, 100)])
+func tensorsAnywhereInAPageMatch(type: TensorType, inputs: Int) throws {
+    let outputs = 17
+    var random = Random(23)
+    for skip in [32, 96, 2144] {
+        let bytes = randomBytes(type, elements: inputs * outputs, using: &random)
+        let file = try matrixFile(type, inputs: inputs, outputs: outputs, bytes: bytes, before: skip)
+        try check(file, "w", rows: [1, 5, 33], label: "\(type), \(skip) bytes further on")
+    }
 }
 
 /// A row of zeros gives zeros; a NaN stays visible in its own row's results and reaches no other row.
@@ -236,7 +290,9 @@ func theFastestPathIsTheChoiceForThisMac(rows: Int) throws {
 
 @Test func unsupportedWeightsThrow() throws {
     let gpu = try GPU()
-    #expect(throws: MatMulError.self) { try WeightMatrix(gpu: gpu, file: matrixFile(.f16, inputs: 4, outputs: 2, bytes: .init(repeating: 0, count: 16)), name: "w") }
+    #expect(throws: MatMulError.unsupportedType(.f16)) {
+        try WeightMatrix(gpu: gpu, file: matrixFile(.f16, inputs: 4, outputs: 2, bytes: .init(repeating: 0, count: 16)), name: "w")
+    }
 }
 
 /// Stands in front of an encoder and notes the order of dispatches and barriers. Everything else goes straight through.

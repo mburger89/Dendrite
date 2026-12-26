@@ -99,10 +99,87 @@ private func eventually(_ condition: () -> Bool) -> Bool {
 
     @Test func configurationIsReadFromTheFile() throws {
         let configuration = try model().configuration
+        #expect(configuration.heads == .qwen27B)
         #expect(configuration.layers == 3)
         #expect(configuration.width == TinyModel.width)
         #expect(configuration.vocabulary == vocabulary)
         #expect(!configuration.isAttention(layer: 0) && configuration.isAttention(layer: 2))
+    }
+
+    /// A file without `output.weight` scores with its word table: the same numbers as a file that holds a copy of the
+    /// table under that name.
+    @Test(arguments: [false, true])
+    func theWordTableScoresAsACopyOfItDoes(guessing: Bool) throws {
+        var tied = TinyModel(seed: 11, guessing: guessing)
+        tied.tensors["output.weight"] = nil
+        var copied = tied
+        copied.tensors["output.weight"] = copied.tensors["token_embd.weight"]
+        let files = try [tied.open(), copied.open()]
+        let runs = try files.map { file in
+            let model = try QwenModel(gpu: gpu, file: file, contextTokens: 600, guessing: guessing ? .full : nil)
+            let many = try model.step(tokens(0..<40), scores: .all)
+            var scores = (0..<40).map { Array(many.scores(row: $0)) }
+            var picks = many.topTokens
+            let one = try model.step(tokens(40..<41), scores: .last)
+            scores.append(Array(one.scores(row: 0)))
+            picks += one.topTokens
+            if guessing { picks += try model.draft(after: one.topTokens[0], count: 4) }
+            return (scores: scores, picks: picks)
+        }
+        #expect(runs[0].scores == runs[1].scores)
+        #expect(runs[0].picks == runs[1].picks)
+        #expect(runs[0].picks.count == (guessing ? 45 : 41))
+    }
+
+    @Test(arguments: bothSizes)
+    func bothPairsOfHeadCountsAreAccepted(heads: HeadCounts) throws {
+        let file = try TinyModel(seed: 11, heads: heads).open()
+        #expect(try QwenConfiguration(file: file).heads == heads)
+    }
+
+    /// A pair nobody tried is refused by name, before anything runs.
+    @Test func refusesUntriedHeadCounts() throws {
+        func refuses(_ key: String, expected: Int, found: Int, _ integers: [String: Int]) throws {
+            try self.refuses(QwenError.unsupportedValue(key: "qwen35.\(key)", expected: expected, found: found)) {
+                $0.integers.merge(integers) { $1 }
+            }
+        }
+        try refuses("ssm.time_step_rank", expected: 48, found: 32,
+                    ["attention.head_count": 24, "ssm.time_step_rank": 32])
+        try refuses("ssm.time_step_rank", expected: 32, found: 48,
+                    ["attention.head_count": 16, "ssm.time_step_rank": 48])
+        try refuses("attention.head_count", expected: 24, found: 32,
+                    ["attention.head_count": 32, "ssm.time_step_rank": 64])
+        try refuses("ssm.inner_size", expected: 6144, found: 4096, ["ssm.inner_size": 4096])
+        try refuses("ssm.inner_size", expected: 4096, found: 6144,
+                    ["attention.head_count": 16, "ssm.time_step_rank": 32, "ssm.inner_size": 6144])
+        let message = "\(QwenError.unsupportedValue(key: "qwen35.attention.head_count", expected: 24, found: 32))"
+        #expect(message.contains("qwen35.attention.head_count is 32") && message.contains("16 or 24"), "\(message)")
+    }
+
+    /// Two models of different sizes in one process, stepped in turns, each as it is alone.
+    @Test func modelsOfBothSizesInTurns() throws {
+        let files = try bothSizes.map { try TinyModel(seed: 11, heads: $0).open() }
+        func load(_ file: GGUFFile) throws -> QwenModel {
+            try QwenModel(gpu: gpu, file: file, contextTokens: 600)
+        }
+        let steps = [tokens(0..<40), tokens(40..<41), tokens(41..<49), tokens(49..<50)]
+        let alone = try files.map { file in
+            let model = try load(file)
+            return try steps.map { Array(try model.step($0, scores: .last).scores(row: 0)) }
+        }
+        let models = try files.map(load)
+        for (step, tokens) in steps.enumerated() {
+            for (index, model) in models.enumerated() {
+                let scores = Array(try model.step(tokens, scores: .last).scores(row: 0))
+                #expect(scores == alone[index][step], "\(bothSizes[index]), step \(step)")
+            }
+        }
+        // And the smaller one agrees with itself over other step sizes, as the larger does below.
+        for (index, file) in files.enumerated() {
+            let whole = try read(load(file), tokens(0..<50))
+            #expect(relativeError(try read(load(file), tokens(0..<50), size: 7), whole) < 1e-3, "\(bothSizes[index])")
+        }
     }
 
     /// Prompts that fill one step of 512 exactly, go one token over it, and go a few over it.
@@ -568,6 +645,75 @@ private func eventually(_ condition: () -> Bool) -> Bool {
                 }
             }
         }
+        let start = output.contents().bindMemory(to: Float.self, capacity: expected.count)
+        #expect(Array(UnsafeBufferPointer(start: start, count: expected.count)) == expected)
+    }
+
+    /// Q4_K and Q8_0 word tables made of blocks llama.cpp wrote and read back (Fixtures/formats.json), so that what is
+    /// expected of each row is llama.cpp's own numbers. Width 512 is 2 blocks of Q4_K, 288 is 9 of Q8_0.
+    @Test(arguments: [("q4_K", TensorType.q4_K, 512), ("q8_0", .q8_0, 288)])
+    func embeddingRowsOfTheNewerFormatsAreUnpacked(name: String, type: TensorType, width: Int) throws {
+        let url = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "../Fixtures/formats.json")
+        let all = try JSONDecoder().decode([String: [String: String]].self, from: Data(contentsOf: url))
+        let one = try #require(all[name])
+        let blocks = try [UInt8](#require(Data(base64Encoded: one["bytes"] ?? "")))
+        let data = try #require(Data(base64Encoded: one["values"] ?? ""))
+        let numbers = data.withUnsafeBytes { raw in
+            (0..<data.count / 4).map { raw.loadUnaligned(fromByteOffset: 4 * $0, as: Float.self) }
+        }
+        // The blocks over and over, for as many rows as the table has.
+        let words = 20, perRow = width / type.blockElements, there = blocks.count / type.blockBytes
+        var bytes = [UInt8](), values = [Float]()
+        for i in 0..<words * perRow {
+            let block = i % there
+            bytes += blocks[block * type.blockBytes..<(block + 1) * type.blockBytes]
+            values += numbers[block * type.blockElements..<(block + 1) * type.blockElements]
+        }
+        try expectEmbedding(type, width: width, words: words, bytes: bytes, values: values)
+    }
+
+    @Test func q6EmbeddingRowsAreUnpacked() throws {
+        let width = 512, words = 20
+        var random = SystemRandomNumberGenerator()
+        var bytes = [UInt8](), values = [Float]()
+        for _ in 0..<words * width / 256 {
+            var b = (0..<208).map { _ in UInt8.random(in: 0...255, using: &random) }
+            let d = Float16.random(in: 1e-4...1e-2, using: &random).bitPattern
+            b += [UInt8(d & 255), UInt8(d >> 8)]
+            bytes += b
+            for i in 0..<256 {
+                let h = i / 128, quarter = i / 32 % 4, l = i % 32
+                let low = Int(b[64 * h + 32 * (quarter % 2) + l]) >> (4 * (quarter / 2)) & 15
+                let q = low | (Int(b[128 + 32 * h + l]) >> (2 * quarter) & 3) << 4
+                values.append(Float(Float16(bitPattern: d)) * Float(Int8(bitPattern: b[192 + i / 16])) * Float(q - 32))
+            }
+        }
+        try expectEmbedding(.q6_K, width: width, words: words, bytes: bytes, values: values)
+    }
+
+    @Test(arguments: [TensorType.q5_K, .f16, .bf16])
+    func embeddingRefusesOtherTypes(type: TensorType) throws {
+        let width = 512, words = 4
+        var model = tiny
+        let bytes = words * width / type.blockElements * type.blockBytes
+        model.tensors = ["token_embd.weight": TinyModel.Tensor(shape: [width, words], type: type, data: Data(count: bytes))]
+        let file = try model.open()
+        #expect(throws: QwenError.unsupportedType(tensor: "token_embd.weight", type: type)) {
+            _ = try Embedding(gpu: gpu, file: file, width: width, maxRows: 4)
+        }
+    }
+
+    private func expectEmbedding(_ type: TensorType, width: Int, words: Int, bytes: [UInt8], values: [Float]) throws {
+        var model = tiny
+        model.tensors = ["token_embd.weight": TinyModel.Tensor(shape: [width, words], type: type, data: Data(bytes))]
+        let file = try model.open()
+        let embedding = try Embedding(gpu: gpu, file: file, width: width, maxRows: 4)
+        let picks: [Int32] = [19, 0, 7]
+        let output = try gpu.buffer(bytes: picks.count * width * 4)
+        _ = try CommandStream(gpu: gpu).run { e in
+            embedding.encode(e, tokens: picks, output: output)
+        }
+        let expected = picks.flatMap { values[Int($0) * width..<(Int($0) + 1) * width] }
         let start = output.contents().bindMemory(to: Float.self, capacity: expected.count)
         #expect(Array(UnsafeBufferPointer(start: start, count: expected.count)) == expected)
     }

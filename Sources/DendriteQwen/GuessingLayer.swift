@@ -9,7 +9,8 @@ public enum GuessingHead: Sendable {
     /// The whole output table, as a step scores a token.
     case full
     /// The table at one bit a weight picks candidates, and only their rows are scored (`QuickHead`): much faster, and
-    /// now and then it names another token than the full table would.
+    /// now and then it names another token than the full table would. A model whose output table it cannot reduce
+    /// uses `full` instead (`QwenModel.guessingHead` says which).
     case quick
 }
 
@@ -77,9 +78,6 @@ final class GuessingLayer {
         joined = try gpu.buffer(bytes: shared.maxRows * 2 * row)
         headRow = try gpu.buffer(bytes: row)
         if let output {
-            guard output.type == .q6_K, output.inputs % 1024 == 0 else {
-                throw QwenError.quickHeadUnsupported(type: output.type, width: output.inputs)
-            }
             scores = nil
             quick = try QuickHead(gpu: gpu, weights: output)
         } else {

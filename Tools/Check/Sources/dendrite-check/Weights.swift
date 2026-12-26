@@ -43,6 +43,23 @@ final class ModelFile {
         return data
     }
 
+    /// The chosen rows of a quantised table as Float32, unpacked on the CPU.
+    func floatRows(_ name: String, _ rows: [Int32]) throws -> [Float] {
+        let info = try info(name)
+        let width = info.ne[0], rowBytes = info.bytes / info.ne[1]
+        let convert = try require(ggml_get_type_traits(info.type)?.pointee.to_float, "\(name): no way to read this type")
+        let data = try data(name)
+        var out = [Float](repeating: 0, count: width * rows.count)
+        data.withUnsafeBytes { bytes in
+            out.withUnsafeMutableBufferPointer { values in
+                for (i, row) in rows.enumerated() {
+                    convert(bytes.baseAddress! + Int(row) * rowBytes, values.baseAddress! + i * width, Int64(width))
+                }
+            }
+        }
+        return out
+    }
+
     private func key(_ name: String) throws -> Int64 {
         let id = gguf_find_key(gguf, name)
         guard id >= 0 else { throw CheckError("the model has no \(name)") }
@@ -50,6 +67,16 @@ final class ModelFile {
     }
 
     func uint(_ name: String) throws -> Int { Int(gguf_get_val_u32(gguf, try key(name))) }
+    /// nil when the file does not have the key.
+    func optionalUint(_ name: String) -> Int? {
+        let id = gguf_find_key(gguf, name)
+        return id < 0 ? nil : Int(gguf_get_val_u32(gguf, id))
+    }
+    func has(_ name: String) -> Bool { ggml_get_tensor(meta, name) != nil }
+    /// The tensor's type as ggml names it, in capitals where llama.cpp writes them so; nil when the file has no such tensor.
+    func typeName(_ name: String) -> String? {
+        has(name) ? (try? info(name)).map { String(cString: ggml_type_name($0.type)).uppercased() } : nil
+    }
     func float(_ name: String) throws -> Float { gguf_get_val_f32(gguf, try key(name)) }
 
     func ints(_ name: String) throws -> [Int32] {

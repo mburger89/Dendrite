@@ -28,14 +28,14 @@ struct few_args {
 // column group (0 to 3); `value(j, e)` is the input of the step's weight that sits at (j, e), j < 8, e < 4. Each format
 // picks the arrangement that reads its bytes once.
 struct few_iq4 {
+    typedef half element;
     typedef dnr_iq4_block block;
-    static constant constexpr uint block_inputs = 256;
     // Half `chunk & 1` of a block is four sub-blocks, one per column group: 16 bytes, low nibbles then high ones.
     static uint input(uint chunk, uint f, uint j, uint e) {
         return (chunk >> 1) * 256 + 32 * (4 * (chunk & 1) + f) + 4 * j + e;
     }
     template <typename Tensor>
-    static inline void weights(device const uchar *row, uint chunk, uint f, uint nq, thread Tensor &b) {
+    static inline void weights(device const uchar *row, uint inputs, uint chunk, uint f, uint nq, thread Tensor &b) {
         device const block &bl = *reinterpret_cast<device const block *>(row + (chunk >> 1) * sizeof(block));
         uint sb = 4 * (chunk & 1) + f;
         float scale = dnr_iq4_scale(bl, sb);
@@ -48,16 +48,67 @@ struct few_iq4 {
     }
 };
 
+struct few_q4 {
+    typedef half element;
+    typedef dnr_q4_block block;
+    // As Q5_K below: a column group takes 16 bytes and both their nibbles.
+    static uint input(uint chunk, uint f, uint j, uint e) {
+        uint g = 2 * (chunk & 1) + f / 2, l = 16 * (f & 1) + 4 * (j & 3) + e;
+        return (chunk >> 1) * 256 + 64 * g + 32 * (j >> 2) + l;
+    }
+    template <typename Tensor>
+    static inline void weights(device const uchar *row, uint inputs, uint chunk, uint f, uint nq, thread Tensor &b) {
+        device const block &bl = *reinterpret_cast<device const block *>(row + (chunk >> 1) * sizeof(block));
+        uint g = 2 * (chunk & 1) + f / 2, first = 16 * (f & 1);
+        float d = dnr_half(bl.d), dmin = dnr_half(bl.dmin);
+        uint2 sm0 = dnr_q4_scale_min(bl, 2 * g), sm1 = dnr_q4_scale_min(bl, 2 * g + 1);
+        float2 scales = d * float2(sm0.x, sm1.x), mins = dmin * float2(sm0.y, sm1.y);
+        uint4 words = uint4(*reinterpret_cast<device const packed_uint4 *>(bl.qs + 32 * g + first));
+        FEW_UNROLL for (uint j = 0; j < 8; j++) {
+            uint half_ = j >> 2;
+            uint4 q = (uint4(as_type<uchar4>(words[j & 3])) >> (4 * half_)) & 15;
+            float4 v = scales[half_] * float4(q) - mins[half_];
+            FEW_UNROLL for (uint e = 0; e < 4; e++) b[(few_n / 2) * j + 4 * nq + e] = half(v[e]);
+        }
+    }
+};
+
+struct few_q8 {
+    typedef half element;
+    typedef dnr_q8_block block;
+    // A chunk is four blocks, one for each column group, and a thread takes all 32 weights of its block.
+    static uint input(uint chunk, uint f, uint j, uint e) { return chunk * few_k + 32 * f + 4 * j + e; }
+    template <typename Tensor>
+    static inline void weights(device const uchar *row, uint inputs, uint chunk, uint f, uint nq, thread Tensor &b) {
+        uint at = 4 * chunk + f;
+        // A row need not fill the last chunk. There are no weights there, and the activations are zeros.
+        if (32 * at >= inputs) {
+            FEW_UNROLL for (uint j = 0; j < 8; j++) {
+                FEW_UNROLL for (uint e = 0; e < 4; e++) b[(few_n / 2) * j + 4 * nq + e] = 0.0h;
+            }
+            return;
+        }
+        // Blocks of 34 bytes start on any even byte, so nothing wider than 2 bytes is asked for.
+        device const block &bl = *reinterpret_cast<device const block *>(row + at * sizeof(block));
+        float d = dnr_half(bl.d);
+        device const packed_char4 *q = reinterpret_cast<device const packed_char4 *>(bl.qs);
+        FEW_UNROLL for (uint j = 0; j < 8; j++) {
+            float4 v = d * float4(char4(q[j]));
+            FEW_UNROLL for (uint e = 0; e < 4; e++) b[(few_n / 2) * j + 4 * nq + e] = half(v[e]);
+        }
+    }
+};
+
 struct few_q5 {
+    typedef half element;
     typedef dnr_q5_block block;
-    static constant constexpr uint block_inputs = 256;
     // A column group takes 16 low-nibble bytes and both their nibbles: 16 weights of sub-block 2g and 16 of 2g + 1.
     static uint input(uint chunk, uint f, uint j, uint e) {
         uint g = 2 * (chunk & 1) + f / 2, l = 16 * (f & 1) + 4 * (j & 3) + e;
         return (chunk >> 1) * 256 + 64 * g + 32 * (j >> 2) + l;
     }
     template <typename Tensor>
-    static inline void weights(device const uchar *row, uint chunk, uint f, uint nq, thread Tensor &b) {
+    static inline void weights(device const uchar *row, uint inputs, uint chunk, uint f, uint nq, thread Tensor &b) {
         device const block &bl = *reinterpret_cast<device const block *>(row + (chunk >> 1) * sizeof(block));
         uint g = 2 * (chunk & 1) + f / 2, first = 16 * (f & 1);
         float d = dnr_half(bl.d), dmin = dnr_half(bl.dmin);
@@ -77,14 +128,14 @@ struct few_q5 {
 };
 
 struct few_q6 {
+    typedef half element;
     typedef dnr_q6_block block;
-    static constant constexpr uint block_inputs = 256;
     // A chunk is half `chunk & 1` of a block; a column group takes 8 of its 32 l, with all four weights of each l.
     static uint input(uint chunk, uint f, uint j, uint e) {
         return (chunk >> 1) * 256 + 128 * (chunk & 1) + 32 * (j >> 1) + 8 * f + 4 * (j & 1) + e;
     }
     template <typename Tensor>
-    static inline void weights(device const uchar *row, uint chunk, uint f, uint nq, thread Tensor &b) {
+    static inline void weights(device const uchar *row, uint inputs, uint chunk, uint f, uint nq, thread Tensor &b) {
         device const block &bl = *reinterpret_cast<device const block *>(row + (chunk >> 1) * sizeof(block));
         uint h = chunk & 1;
         float d = dnr_half(bl.d);
@@ -107,8 +158,40 @@ struct few_q6 {
 
 // Plain floats, for completeness. Their inputs need not be a multiple of anything.
 struct few_f32 {
-    static constant constexpr uint block_inputs = 1;
+    typedef half element;
     static uint input(uint chunk, uint f, uint j, uint e) { return chunk * few_k + 32 * f + 4 * j + e; }
+    template <typename Tensor>
+    static inline void weights(device const uchar *row, uint inputs, uint chunk, uint f, uint nq, thread Tensor &b) {
+        device const float *w = reinterpret_cast<device const float *>(row);
+        FEW_UNROLL for (uint j = 0; j < few_steps; j++) {
+            uint first = input(chunk, f, j, 0);
+            FEW_UNROLL for (uint e = 0; e < 4; e++) {
+                b[(few_n / 2) * j + 4 * nq + e] = first + e < inputs ? half(w[first + e]) : 0.0h;
+            }
+        }
+    }
+};
+
+// BF16 weights are not unpacked: the matrix unit takes them as they are beside half activations, and a half could not
+// hold all of them.
+struct few_bf16 {
+    typedef bfloat element;
+    static uint input(uint chunk, uint f, uint j, uint e) { return few_f32::input(chunk, f, j, e); }
+    template <typename Tensor>
+    static inline void weights(device const uchar *row, uint inputs, uint chunk, uint f, uint nq, thread Tensor &b) {
+        device const ushort *w = reinterpret_cast<device const ushort *>(row);
+        FEW_UNROLL for (uint j = 0; j < few_steps; j++) {
+            uint first = input(chunk, f, j, 0);
+            // All four together where the row has them, which is everywhere but at the end of an unusual width.
+            ushort4 bits = 0;
+            if (first + 4 <= inputs) {
+                bits = ushort4(*reinterpret_cast<device const packed_ushort4 *>(w + first));
+            } else {
+                for (uint e = 0; e < 4; e++) bits[e] = first + e < inputs ? w[first + e] : 0;
+            }
+            FEW_UNROLL for (uint e = 0; e < 4; e++) b[(few_n / 2) * j + 4 * nq + e] = as_type<bfloat>(bits[e]);
+        }
+    }
 };
 
 // Activations go in as halves, and that rounding alone costs about as much accuracy as the half weights. So with 8
@@ -149,11 +232,12 @@ constexpr matmul2d_descriptor few_descriptor() {
 // How the right operand's cooperative tensor, which holds the weights, is spread over a simdgroup is implementation
 // defined. This writes down what it is on this GPU: for every lane and each of its `slots` elements whether it is valid,
 // its input and its output, and the tensor's capacity. MatMulAcceleratorFew compares it with what `matmul_few` assumes.
+template <typename Element>
 [[kernel]] void matmul_few_layout(device uint4 *table [[buffer(0)]], constant uint &slots [[buffer(1)]],
                                   uint lane [[thread_index_in_simdgroup]]) {
     constexpr auto descriptor = few_descriptor<16>();
     matmul2d<descriptor, execution_simdgroup> op;
-    auto b = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto b = op.template get_right_input_cooperative_tensor<half, Element, float>();
     for (ushort i = 0; i < slots; i++) {
         uint4 element = uint4(0, 0, 0, b.get_capacity());
         if (i < b.get_capacity() && b.is_valid_element(i)) {
@@ -163,47 +247,14 @@ constexpr matmul2d_descriptor few_descriptor() {
         table[lane * slots + i] = element;
     }
 }
+template [[host_name("matmul_few_layout")]] [[kernel]] void matmul_few_layout<half>(device uint4 *, constant uint &, uint);
+template [[host_name("matmul_few_layout_bf16")]] [[kernel]] void matmul_few_layout<bfloat>(device uint4 *, constant uint &,
+                                                                                         uint);
 
-template <typename Format, int M>
-[[kernel]] void matmul_few(device const uchar *weights [[buffer(0)]], const device half *ordered [[buffer(1)]],
-                           device float *y [[buffer(2)]], constant few_args &args [[buffer(3)]],
-                           threadgroup float *parts [[threadgroup(0)]],
-                           uint tile [[threadgroup_position_in_grid]],
-                           uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]],
-                           uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
-    constexpr auto descriptor = few_descriptor<M>();
-    matmul2d<descriptor, execution_simdgroup> op;
-    typedef tensor<device half, extents<int, few_k, M>, tensor_inline> activations;
-    auto b = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto c = op.template get_destination_cooperative_tensor<activations, decltype(b), float>();
-    FEW_UNROLL for (ushort i = 0; i < c.get_capacity(); i++) c[i] = 0;
-
-    // Which column group and which first row of the tile this thread holds. Its other weights follow at fixed steps:
-    // b[8j + 4nq + e] is (input 16j + 4f + e, output lane_row + 8nq).
-    uint f = b.get_multidimensional_index(ushort(0))[0] / 4;
-    uint lane_row = b.get_multidimensional_index(ushort(0))[1];
-
-    for (uint chunk = sg; chunk * few_k < args.inputs; chunk += sgs) {
-        FEW_UNROLL for (uint nq = 0; nq < few_n / 8; nq++) {
-            uint n = min(tile * few_n + lane_row + 8 * nq, args.outputs - 1);
-            device const uchar *row = weights + size_t(n) * args.row_bytes;
-            if constexpr (Format::block_inputs > 1) {
-                Format::weights(row, chunk, f, nq, b);
-            } else {
-                device const float *w = reinterpret_cast<device const float *>(row);
-                FEW_UNROLL for (uint j = 0; j < few_steps; j++) {
-                    uint first = Format::input(chunk, f, j, 0);
-                    FEW_UNROLL for (uint e = 0; e < 4; e++) {
-                        b[(few_n / 2) * j + 4 * nq + e] = first + e < args.inputs ? half(w[first + e]) : 0.0h;
-                    }
-                }
-            }
-        }
-        activations a(const_cast<device half *>(ordered) + size_t(chunk) * M * few_k, extents<int, few_k, M>());
-        op.run(a, b, c);
-    }
-
-    // Add the simdgroups' parts.
+// The end of both kernels below: adds the simdgroups' parts and writes the tile's results.
+template <int M, typename Sums>
+static inline void few_add(thread Sums &c, device float *y, constant few_args &args, threadgroup float *parts,
+                           uint tile, uint sg, uint sgs, uint tid, uint threads) {
     FEW_UNROLL for (ushort i = 0; i < c.get_capacity(); i++) {
         if (c.is_valid_element(i)) {
             uint n = c.get_multidimensional_index(i)[0], m = c.get_multidimensional_index(i)[1];
@@ -222,6 +273,38 @@ template <typename Format, int M>
     }
 }
 
+template <typename Format, int M>
+[[kernel]] void matmul_few(device const uchar *weights [[buffer(0)]], const device half *ordered [[buffer(1)]],
+                           device float *y [[buffer(2)]], constant few_args &args [[buffer(3)]],
+                           threadgroup float *parts [[threadgroup(0)]],
+                           uint tile [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]],
+                           uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+    constexpr auto descriptor = few_descriptor<M>();
+    matmul2d<descriptor, execution_simdgroup> op;
+    typedef tensor<device half, extents<int, few_k, M>, tensor_inline> activations;
+    auto b = op.template get_right_input_cooperative_tensor<half, typename Format::element, float>();
+    auto c = op.template get_destination_cooperative_tensor<activations, decltype(b), float>();
+    FEW_UNROLL for (ushort i = 0; i < c.get_capacity(); i++) c[i] = 0;
+
+    // Which column group and which first row of the tile this thread holds. Its other weights follow at fixed steps:
+    // b[8j + 4nq + e] is (input 16j + 4f + e, output lane_row + 8nq).
+    uint f = b.get_multidimensional_index(ushort(0))[0] / 4;
+    uint lane_row = b.get_multidimensional_index(ushort(0))[1];
+
+    for (uint chunk = sg; chunk * few_k < args.inputs; chunk += sgs) {
+        FEW_UNROLL for (uint nq = 0; nq < few_n / 8; nq++) {
+            uint n = min(tile * few_n + lane_row + 8 * nq, args.outputs - 1);
+            device const uchar *row = weights + size_t(n) * args.row_bytes;
+            Format::weights(row, args.inputs, chunk, f, nq, b);
+        }
+        activations a(const_cast<device half *>(ordered) + size_t(chunk) * M * few_k, extents<int, few_k, M>());
+        op.run(a, b, c);
+    }
+
+    few_add<M>(c, y, args, parts, tile, sg, sgs, tid, threads);
+}
+
 // The activations are always 16 rows: up to 16 token rows, or up to 8 sent twice.
 #define FEW_KERNEL(format) \
     template [[host_name("matmul_few_order_" #format)]] [[kernel]] void matmul_few_order<few_##format, 16>( \
@@ -229,4 +312,4 @@ template <typename Format, int M>
     template [[host_name("matmul_few_" #format)]] [[kernel]] void matmul_few<few_##format, 16>( \
         device const uchar *, const device half *, device float *, constant few_args &, threadgroup float *, \
         uint, uint, uint, uint, uint);
-FEW_KERNEL(iq4) FEW_KERNEL(q5) FEW_KERNEL(q6) FEW_KERNEL(f32)
+FEW_KERNEL(iq4) FEW_KERNEL(q4) FEW_KERNEL(q5) FEW_KERNEL(q6) FEW_KERNEL(q8) FEW_KERNEL(f32) FEW_KERNEL(bf16)

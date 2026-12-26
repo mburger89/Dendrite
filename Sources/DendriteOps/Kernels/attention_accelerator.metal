@@ -1,7 +1,8 @@
 // Causal attention for many query rows, with the matrix products on the neural accelerators of an M5 or newer.
+// Compiled for a model's head counts (`HeadCounts`): DNR_QUERY_HEADS query heads over 4 key/value heads.
 //
-// One threadgroup takes one key/value head and a tile of queries (they lie as [kv head][row][6 heads][256], so any run
-// of them is one matrix). It goes through the keys in steps: scores = queries x keys into threadgroup memory, turned
+// One threadgroup takes one key/value head and a tile of queries (they lie as [kv head][row][PER_KV heads][256], so any
+// run of them is one matrix). It goes through the keys in steps: scores = queries x keys into threadgroup memory, turned
 // there into weights against the largest score so far; the sums it already has are rescaled, and weights x values is
 // added to them. The sums stay in a cooperative tensor, so keys and values are read once per tile of queries and
 // there is nothing to join afterwards.
@@ -36,6 +37,9 @@ kernel void attend_accel_queries(const device float *queries [[buffer(0)]], devi
     halves[count + at] = half(exact - float(high));
 }
 
+constant constexpr uint QUERY_HEADS = DNR_QUERY_HEADS;
+constant constexpr uint PER_KV = QUERY_HEADS / 4;    // query heads that read each key/value head
+
 // One threadgroup's share: queries, keys a step, simdgroups. Attention.swift dispatches the same numbers. They were the
 // fastest at depth on an M6 (docs/proof-results.md).
 constant constexpr uint MT = 32;
@@ -67,8 +71,8 @@ kernel void attend_accel(const device half *halves [[buffer(0)]],
 
     const uint kv = at.y;
     const uint first_query = at.x * MT;
-    const uint count = min(MT, p.rows * 6 - first_query);
-    const uint last_key = p.position + (first_query + count - 1) / 6 + 1;
+    const uint count = min(MT, p.rows * PER_KV - first_query);
+    const uint last_key = p.position + (first_query + count - 1) / PER_KV + 1;
 
     constexpr auto score_descriptor = matmul2d_descriptor(MT, KS, 256, false, true, false,
                                                           matmul2d_descriptor::mode::multiply_accumulate);
@@ -89,13 +93,13 @@ kernel void attend_accel(const device half *halves [[buffer(0)]],
     // score so far and the sum of its weights. All threads of a query hold the same figures.
     const uint mine = me % MT, part = me / MT;
     const bool working = mine < count;
-    const uint visible = p.position + (first_query + mine) / 6 + 1;
+    const uint visible = p.position + (first_query + mine) / PER_KV + 1;
     const uint4 index = uint4(0, 1, 2, 3) + part * RUN * 4;
     float largest = ACCEL_NO_SCORE;
     float total = 0;
 
-    const size_t q_at = (size_t(kv) * p.rows * 6 + first_query) * 256;
-    const size_t q_low = size_t(p.rows) * 24 * 256;
+    const size_t q_at = (size_t(kv) * p.rows * PER_KV + first_query) * 256;
+    const size_t q_low = size_t(p.rows) * QUERY_HEADS * 256;
     stored q_high((device half *)halves + q_at, dextents<int32_t, 2>(256, count));
     stored q_rest((device half *)halves + q_low + q_at, dextents<int32_t, 2>(256, count));
     const device half *key_head = keys + size_t(kv) * p.capacity * 256;
@@ -181,14 +185,15 @@ kernel void attend_accel(const device half *halves [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Divide by the sum of the weights and apply the gate. Query i of this head is head 6 kv + i % 6 of row i / 6.
+    // Divide by the sum of the weights and apply the gate. Query i of this head is head PER_KV kv + i % PER_KV of row
+    // i / PER_KV.
 #pragma clang loop unroll(full)
     for (ushort i = 0; i < sum.get_capacity(); ++i) {
         if (!sum.is_valid_element(i)) continue;
         const uint n = sum.get_multidimensional_index(i)[0], m = sum.get_multidimensional_index(i)[1];
         if (m >= count) continue;
         const uint q = first_query + m;
-        const size_t head = size_t(q / 6) * 24 + kv * 6 + q % 6;
+        const size_t head = size_t(q / PER_KV) * QUERY_HEADS + kv * PER_KV + q % PER_KV;
         output[head * 256 + n] = sum[i] / totals[m] / (1.0f + exp(-qg[head * 512 + 256 + n]));
     }
 }

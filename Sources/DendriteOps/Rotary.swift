@@ -46,13 +46,15 @@ public final class QueryKeyPrepare {
     /// Only the first 64 of a head's 256 dimensions turn (`qwen35.rope.dimension_count`).
     static let rotated = 64
 
+    private let heads: HeadCounts
     private let pipeline: any MTLComputePipelineState
     /// cos and sin for every position and pair, made once: the GPU's fast sine is not exact enough for large angles.
     private let angles: any MTLBuffer
     public let maxTokens: Int
 
-    public init(gpu: GPU, maxTokens: Int, rotaryBase: Float = 1e7) throws(GPUError) {
-        let library = try KernelLibrary(gpu: gpu, sources: ["rotary.metal"], bundle: .module)
+    public init(gpu: GPU, heads: HeadCounts, maxTokens: Int, rotaryBase: Float = 1e7) throws(GPUError) {
+        self.heads = heads
+        let library = try KernelLibrary(gpu: gpu, sources: ["rotary.metal"], bundle: .module, macros: heads.macros)
         pipeline = try library.pipeline("prepare_qkv", constants: [:])
         self.maxTokens = maxTokens
         let pairs = Self.rotated / 2
@@ -77,17 +79,18 @@ public final class QueryKeyPrepare {
         var firstHead: UInt32
     }
 
-    /// The heads of a row: 24 of queries, then 4 of keys and 4 of values.
-    private static let heads = 32, queryHeads = 24
+    /// The heads of a row: the queries', then 4 of keys and 4 of values.
+    private var headsPerRow: Int { heads.query + 2 * KVCache.kvHeads }
 
-    /// Where the query of head `head` of row `row` starts in `queries`, in floats. The six heads that share a
-    /// key/value head lie together, row after row, which is the order attention reads them in.
-    public static func queryOffset(head: Int, row: Int, rows: Int) -> Int {
-        ((head / 6 * rows + row) * 6 + head % 6) * KVCache.headWidth
+    /// Where the query of head `head` of row `row` starts in `queries`, in floats. The heads that share a key/value
+    /// head lie together, row after row, which is the order attention reads them in.
+    public func queryOffset(head: Int, row: Int, rows: Int) -> Int {
+        let shared = heads.queriesPerKVHead
+        return ((head / shared * rows + row) * shared + head % shared) * KVCache.headWidth
     }
 
-    /// `qg` is [rows, 12288] (per head 256 of query, then 256 of gate), `k` and `v` are [rows, 1024].
-    /// Writes `queries` [4, rows, 6, 256] (see `queryOffset`) and the cache from `position` on.
+    /// `qg` is [rows, query heads × 512] (per head 256 of query, then 256 of gate), `k` and `v` are [rows, 1024].
+    /// Writes `queries` [4, rows, query heads / 4, 256] (see `queryOffset`) and the cache from `position` on.
     public func encode(_ e: any MTLComputeCommandEncoder, qg: any MTLBuffer, k: any MTLBuffer, v: any MTLBuffer,
                        queryWeight: any MTLBuffer, keyWeight: any MTLBuffer, epsilon: Float,
                        queries: any MTLBuffer, cache: KVCache, rows: Int, position: Int) {
@@ -100,7 +103,7 @@ public final class QueryKeyPrepare {
     public func encodeStore(_ e: any MTLComputeCommandEncoder, k: any MTLBuffer, v: any MTLBuffer,
                             keyWeight: any MTLBuffer, epsilon: Float, cache: KVCache, rows: Int, position: Int) {
         // The kernel's bindings for queries are filled with others; the heads that would touch them do not run.
-        encode(e, firstHead: Self.queryHeads, buffers: [k, k, v, keyWeight, keyWeight, angles, v, cache.keyBuffer,
+        encode(e, firstHead: heads.query, buffers: [k, k, v, keyWeight, keyWeight, angles, v, cache.keyBuffer,
                                                         cache.valueBuffer],
                epsilon: epsilon, cache: cache, rows: rows, position: position)
     }
@@ -115,7 +118,7 @@ public final class QueryKeyPrepare {
         for (index, buffer) in buffers.enumerated() { e.setBuffer(buffer, offset: 0, index: index) }
         e.setBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 9)
         // A threadgroup for each head of each row, 8 elements per thread.
-        e.dispatchThreadgroups(MTLSize(width: Self.heads - firstHead, height: rows, depth: 1),
+        e.dispatchThreadgroups(MTLSize(width: headsPerRow - firstHead, height: rows, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 }

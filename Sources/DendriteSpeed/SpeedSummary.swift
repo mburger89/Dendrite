@@ -30,6 +30,8 @@ public enum SpeedSummary {
         // The latest run of each hold, in the order the holds were first run.
         var order: [String] = [], holds: [String: [Substring]] = [:], key = ""
         for line in raw.split(separator: "\n") {
+            // The scripts' note of which model the file is of. It belongs to no part.
+            if line.hasPrefix("## model ") { continue }
             if line.hasPrefix("## part ") {
                 // "## part NAME [hold X] TIME"
                 let words = line.dropFirst(8).split(separator: " ")

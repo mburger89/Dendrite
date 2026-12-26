@@ -30,7 +30,6 @@ enum GuessSpeed: ProofCommand {
         guard let turn = Int(try option("turn", in: arguments) ?? "1") else { throw ProofFailure("--turn takes a number") }
         guard let textsPath = try option("texts", in: arguments) else { throw ProofFailure("--texts is needed") }
         let head = try Write.head(arguments)
-        let headName = try option("head", in: arguments) ?? "quick"
         let plan = GuessPlan(quick: arguments.contains("--quick"))
         let prompts = try option("prompts", in: arguments)?.split(separator: ",").map { text in
             guard let index = Int(text), ReplyPrompt.all.indices.contains(index) else {
@@ -52,6 +51,7 @@ enum GuessSpeed: ProofCommand {
             loaded = (model, tokenizer)
         }
         guard let (model, tokenizer) = loaded else { throw ProofFailure("nothing was loaded") }
+        let headName = try Write.headName(asked: head, used: model.guessingHead)
         // Every prompt is checked before the first is timed.
         let asked = try Dictionary(uniqueKeysWithValues: prompts.map { index in
             let tokens = tokenizer.encode(ReplyPrompt.all[index].chat, parsesSpecial: true)
@@ -80,7 +80,7 @@ enum GuessSpeed: ProofCommand {
         }
 
         let run = GuessSpeedRun(engine: "ours", arm: arm, mode: mode, turn: turn, plan: plan,
-                                head: arm == .plain ? nil : headName) {
+                                head: headName) {
             print($0.jsonLine)
             fflush(stdout)  // So that a run that is stopped keeps what it has measured.
         }

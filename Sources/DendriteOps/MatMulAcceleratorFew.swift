@@ -39,9 +39,11 @@ final class MatMulAcceleratorFew: MatMulKernel {
         return lanes.count == 32
     }
 
-    /// Runs `matmul_few_layout` on one simdgroup, on a queue of its own.
-    static func readLayout(_ gpu: GPU) throws -> [[Element]] {
-        let pipeline = try makeLibrary(gpu).pipeline("matmul_few_layout", constants: [:])
+    /// Runs a layout kernel on one simdgroup, on a queue of its own: `matmul_few_layout` for weights that go in as
+    /// halves, `matmul_few_layout_bf16` for BF16. Without a `library` one is compiled for it.
+    static func readLayout(_ gpu: GPU, kernel: String = "matmul_few_layout",
+                           library: KernelLibrary? = nil) throws -> [[Element]] {
+        let pipeline = try (library ?? makeLibrary(gpu)).pipeline(kernel, constants: [:])
         try MatMulRow.check(pipeline, threads: 32)
         // Room for twice the elements the kernel expects, so that a larger tensor shows.
         var slots: UInt32 = 128
@@ -68,10 +70,12 @@ final class MatMulAcceleratorFew: MatMulKernel {
     /// The answer for each GPU already asked, by its registry ID.
     private static let layoutFits = OSAllocatedUnfairLock(initialState: [UInt64: Bool]())
 
-    private static func deviceFits(_ gpu: GPU) throws -> Bool {
+    /// Asks with the caller's library: compiling it takes long, and it holds the layout kernels.
+    private static func deviceFits(_ gpu: GPU, _ library: KernelLibrary) throws -> Bool {
         let id = gpu.device.registryID
         if let known = layoutFits.withLock({ $0[id] }) { return known }
-        let fits = matches(try readLayout(gpu))
+        let fits = try matches(readLayout(gpu, library: library))
+            && matches(readLayout(gpu, kernel: "matmul_few_layout_bf16", library: library))
         layoutFits.withLock { $0[id] = fits }
         return fits
     }
@@ -93,7 +97,7 @@ final class MatMulAcceleratorFew: MatMulKernel {
     init(gpu: GPU) throws {
         self.gpu = gpu
         library = try Self.makeLibrary(gpu)
-        guard try Self.deviceFits(gpu) else { throw MatMulError.unexpectedLayout }
+        guard try Self.deviceFits(gpu, library) else { throw MatMulError.unexpectedLayout }
     }
 
     init(gpu: GPU, readLayout: LayoutReader) throws {
@@ -114,6 +118,9 @@ final class MatMulAcceleratorFew: MatMulKernel {
         let format: String
         switch w.type {
         case .iq4_XS: format = "iq4"
+        case .q4_K: format = "q4"
+        case .q8_0: format = "q8"
+        case .bf16: format = "bf16"
         case .q5_K: format = "q5"
         case .q6_K: format = "q6"
         case .f32: format = "f32"

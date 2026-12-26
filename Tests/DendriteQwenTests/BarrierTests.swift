@@ -94,7 +94,7 @@ private final class RecordingEncoder: NSObject {
 
     @Test func anAttentionLayer() throws {
         let layer = try AttentionLayer(gpu: gpu, file: SmallModel(seed: 3).open(), index: SmallModel.index,
-                                       maxTokens: 64, maxRows: 4)
+                                       heads: .qwen27B, maxTokens: 64, maxRows: 4)
         let input = try row(SmallModel.width), output = try row(SmallModel.width)
         let recording = try record { e in
             try layer.encode(e, input: input, output: output, rows: 1, position: 0)
@@ -109,7 +109,7 @@ private final class RecordingEncoder: NSObject {
     func anAttentionLayerOnTheAccelerators() throws {
         let rows = 8
         let layer = try AttentionLayer(gpu: gpu, file: SmallModel(seed: 3).open(), index: SmallModel.index,
-                                       maxTokens: 64, maxRows: rows)
+                                       heads: .qwen27B, maxTokens: 64, maxRows: rows)
         #expect(layer.workspace.attention.usesAccelerators(rows: rows))
         let input = try row(rows * SmallModel.width), output = try row(rows * SmallModel.width)
         let recording = try record { e in
@@ -121,7 +121,8 @@ private final class RecordingEncoder: NSObject {
     }
 
     @Test func aDeltaNetLayer() throws {
-        let layer = try DeltaNetLayer(gpu: gpu, file: TinyModel(seed: 3).open(), index: 0, maxGuesses: 7)
+        let layer = try DeltaNetLayer(gpu: gpu, file: TinyModel(seed: 3).open(), index: 0, heads: .qwen27B,
+                                      maxGuesses: 7)
         let input = try row(TinyModel.width), output = try row(TinyModel.width)
         let qkv = ObjectIdentifier(layer.workspace.buffer(.qkv))
         let recording = try record { e in
@@ -140,7 +141,7 @@ private final class RecordingEncoder: NSObject {
         let page = Int(getpagesize())
         let mapped = try gpu.buffer(noCopy: UnsafeRawBufferPointer(
             start: file.mappingBase, count: (file.mappingLength + page - 1) / page * page))
-        let workspace = try LayerWorkspace(gpu: gpu, width: TinyModel.width,
+        let workspace = try LayerWorkspace(gpu: gpu, heads: .qwen27B, width: TinyModel.width,
                                            feedForwardWidth: TinyModel.feedForward, maxRows: 4)
         let table = try OutputTable(gpu: gpu, file: file, mapped: mapped, workspace: workspace,
                                     configuration: QwenConfiguration(file: file), rows: 1)

@@ -20,7 +20,8 @@ struct RoundResult: Encodable {
 /// sample, so that a drift of the machine meets all of them. With `extra`, one MTP guess and the MTP layer reading kept
 /// tokens are timed in the same turns.
 func rounds(modelPath: String, rowCounts: [Int], snapshots: Int, extra: Bool, runs: Int = 9) throws {
-    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: false, rollbackSnapshots: UInt32(snapshots))
+    let model = try FullModel(path: modelPath, microBatch: 256, hostStates: false, guessing: extra ? true : nil,
+                              rollbackSnapshots: UInt32(snapshots))
     let tokens = try model.tokenize(captureText)
     let stored = 512
     let zeros = [Float](repeating: 0, count: model.width)
@@ -29,7 +30,9 @@ func rounds(modelPath: String, rowCounts: [Int], snapshots: Int, extra: Bool, ru
     try model.decode(Array(tokens[0..<stored]), at: 0, allLogits: false)
     // A copy to go back to: a hybrid model cannot drop more than it can replay.
     llama_memory_seq_cp(memory, 0, 1, -1, -1)
-    try model.draft(Array(tokens[0..<stored]), states: [[Float]](repeating: zeros, count: stored), at: 0, scores: false)
+    if model.guessing {
+        try model.draft(Array(tokens[0..<stored]), states: [[Float]](repeating: zeros, count: stored), at: 0, scores: false)
+    }
 
     struct Item {
         let step: String
@@ -62,9 +65,9 @@ func rounds(modelPath: String, rowCounts: [Int], snapshots: Int, extra: Bool, ru
         let batch = (0..<rows).map { tokens[stored + $0] }
         let time = try seconds {
             try model.draft(batch, states: [[Float]](repeating: zeros, count: rows), at: stored, scores: scores)
-            if scores { _ = try model.logits(model.drafter, row: 0) }
+            if scores { _ = try model.logits(try model.drafter(), row: 0) }
         }
-        guard llama_memory_seq_rm(llama_get_memory(model.drafter), 0, llama_pos(stored), -1) else { throw CheckError("could not roll back MTP") }
+        guard llama_memory_seq_rm(llama_get_memory(try model.drafter()), 0, llama_pos(stored), -1) else { throw CheckError("could not roll back MTP") }
         return time
     }
 

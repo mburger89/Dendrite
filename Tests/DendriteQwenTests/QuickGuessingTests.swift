@@ -13,6 +13,36 @@ private func tokens(_ range: Range<Int>) -> [Int32] {
     range.map { Int32(($0 &* 7919 &+ 3) % wide.tokenCount) }
 }
 
+/// `model` with its output table as BF16 or Q8_0, made of random numbers.
+private func with(table type: TensorType, _ model: TinyModel) -> TinyModel {
+    var model = model
+    var random = SeededFloats(state: 17)
+    let width = model.rowWidth, rows = model.tokenCount
+    var data = Data()
+    if type == .bf16 {
+        for value in random.floats(width * rows) {
+            withUnsafeBytes(of: UInt16(truncatingIfNeeded: value.bitPattern >> 16)) { data.append(contentsOf: $0) }
+        }
+    } else {
+        for _ in 0..<(width / 32 * rows) {
+            withUnsafeBytes(of: Float16(1.0 / 128).bitPattern) { data.append(contentsOf: $0) }
+            for value in random.floats(32) { data.append(UInt8(bitPattern: Int8(value * 127))) }
+        }
+    }
+    model.tensors["output.weight"] = TinyModel.Tensor(shape: [width, rows], type: type, data: data)
+    return model
+}
+
+private struct SeededFloats {
+    var state: UInt64
+    mutating func floats(_ count: Int) -> [Float] {
+        (0..<count).map { _ in
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Float(state >> 40) / Float(1 << 24) * 2 - 1
+        }
+    }
+}
+
 private final class Fail {
     var next = false
 }
@@ -44,14 +74,17 @@ private final class Fail {
 
     /// The layer's row of the last guess, which says more than the guess does.
     private func row(_ model: QwenModel) throws -> [Float] {
-        floats(try #require(model.guessing).headRow, wide.rowWidth)
+        floats(try #require(model.guessing).headRow, model.configuration.width)
     }
 
     /// The head cannot be made to take every token (scores far below the best one never are), so what is asked is
     /// this: wherever the full table's pick is among the candidates, both pick it and give it the same score. Guess by
     /// guess: the candidates seen are those of a draft's last guess.
-    @Test func quickAndFullGiveTheSameGuesses() throws {
-        let quick = try model(), full = try model(guessing: .full)
+    @Test(arguments: [TensorType.q6_K, .bf16])
+    func quickAndFullGiveTheSameGuesses(type: TensorType) throws {
+        let file = type == .q6_K ? self.file : try with(table: type, wide).open()
+        let quick = try model(file: file), full = try model(guessing: .full, file: file)
+        #expect(quick.guessingHead == .quick && full.guessingHead == .full)
         let head = try #require(quick.guessing?.quick)
         let table = try #require(full.guessing?.scores)
         #expect(quick.guessing != nil && quick.guessing?.scores == nil)
@@ -173,12 +206,37 @@ private final class Fail {
         #expect(on.text == off.text)
     }
 
-    @Test(arguments: [(64, false), (256, true)])
-    func refusesATableItCannotReduce(width: Int, packed: Bool) throws {
-        let file = try TinyModel(seed: 11, guessing: true, width: width, vocabulary: 1000, packed: packed).open()
-        let refusal = QwenError.quickHeadUnsupported(type: packed ? .q6_K : .f32, width: width)
-        #expect(throws: refusal) { _ = try model(file: file) }
-        #expect(refusal.description.contains("quick head"))
-        #expect(try model(guessing: .full, file: file).canGuess)
+    /// Asked for the quick head over a table it cannot reduce, the model guesses with the full one.
+    @Test(arguments: [(TensorType.q8_0, 1024), (.q6_K, 2560), (.f32, 64)])
+    func guessesWithTheFullTableWhereTheQuickHeadCannot(type: TensorType, width: Int) throws {
+        var tiny = TinyModel(seed: 11, guessing: true, width: width, vocabulary: 1000, packed: type != .f32)
+        if type == .q8_0 { tiny = with(table: type, tiny) }
+        #expect(tiny.tensors["output.weight"]?.type == type)
+        let file = try tiny.open()
+        let asked = try model(file: file), full = try model(guessing: .full, file: file)
+        #expect(asked.guessingHead == .full)
+        #expect(try #require(asked.guessing).quick == nil && asked.guessing?.scores != nil)
+        try read(asked, tokens(0..<20))
+        try read(full, tokens(0..<20))
+        let guesses = try asked.draft(after: 77, count: 4)
+        #expect(guesses.count == 4)
+        #expect(try full.draft(after: 77, count: 4) == guesses && row(asked) == row(full))
+
+        func write(_ model: QwenModel, planner: GuessPlanner?) throws -> (text: String, guesses: Int) {
+            var text = ""
+            let statistics = try writeText(
+                model, bytes: { Array("\($0) ".utf8) }, endOfText: [], prompt: tokens(0..<20),
+                settings: SamplerSettings(temperature: 0, seed: 3), limit: 20, planner: planner
+            ) { text += $0; return true }
+            return (text, statistics.guessesMade)
+        }
+        asked.reset()
+        let on = try write(asked, planner: GuessPlanner(fixed: 4)), off = try write(model(guessing: nil, file: file), planner: nil)
+        #expect(on.guesses > 0)
+        #expect(on.text == off.text)
+    }
+
+    @Test func aModelWithoutGuessingHasNoHead() throws {
+        #expect(try model(guessing: nil).guessingHead == nil)
     }
 }

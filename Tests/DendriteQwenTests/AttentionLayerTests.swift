@@ -19,10 +19,11 @@ private struct SeededFloats {
 /// The whole layer against plain Swift on a narrow synthetic model. The values captured from llama.cpp are compared in
 /// `CaptureTests`.
 @Suite struct AttentionLayerTests {
-    @Test func stepsMatchSwiftAndRewindRepeatsThem() throws {
+    @Test(arguments: bothSizes)
+    func stepsMatchSwiftAndRewindRepeatsThem(heads: HeadCounts) throws {
         let gpu = try GPU()
-        let model = SmallModel(seed: 9)
-        let layer = try AttentionLayer(gpu: gpu, file: model.open(), index: SmallModel.index, maxTokens: 700,
+        let model = SmallModel(seed: 9, heads: heads)
+        let layer = try AttentionLayer(gpu: gpu, file: model.open(), index: SmallModel.index, heads: heads, maxTokens: 700,
                                        maxRows: 64)
         let stream = try CommandStream(gpu: gpu)
         var random = SeededFloats(state: 1)
@@ -45,8 +46,9 @@ private struct SeededFloats {
             let reference = tokens.flatMap { expected[$0] }
             let error = worstRow(ours, reference, columns: width)
             print("worst row of tokens \(tokens) against Swift: \(error)")
-            // Known: through the whole layer the half products of the accelerator paths leave a row 1.2e-3 from float
-            // arithmetic for some inputs (random ones; these are seeded). With float products no row is above 3e-5.
+            // Known: through the whole layer the half products of the accelerator paths leave a row over 1e-3 from float
+            // arithmetic for some inputs (random ones; these are seeded): 1.02e-3 at the worst with 24 query heads,
+            // 1.40e-3 with 16. With float products no row is above 3e-5.
             withKnownIssue("a row of the layer on the half paths can be over 1e-3 off") {
                 #expect(error < 1e-3, "tokens \(tokens): \(error)")
             } when: {
@@ -75,24 +77,24 @@ private struct SeededFloats {
         let gpu = try GPU()
         let model = SmallModel(seed: 1)
         #expect(throws: (any Error).self) {
-            try AttentionLayer(gpu: gpu, file: model.open(), index: 7, maxTokens: 64)
+            try AttentionLayer(gpu: gpu, file: model.open(), index: 7, heads: .qwen27B, maxTokens: 64)
         }
     }
 
     /// A concurrent encoder runs dispatches side by side wherever no barrier forbids it, so a missing barrier shows.
     /// 5 rows take the float attention, 8 and 512 the accelerators' where there are any.
-    @Test(arguments: [5, 8, 512])
-    func concurrentEncoderGivesTheSameResult(rows: Int) throws {
+    @Test(arguments: bothSizes, [5, 8, 512])
+    func concurrentEncoderGivesTheSameResult(heads: HeadCounts, rows: Int) throws {
         let gpu = try GPU()
-        let model = SmallModel(seed: 2)
+        let model = SmallModel(seed: 2, heads: heads)
         let file = try model.open()
         let queue = try #require(gpu.device.makeCommandQueue())
         let values = (0..<rows * width).map { Float($0 % 17) / 8 - 1 }
         let input = try values.withUnsafeBytes { try gpu.buffer(copying: $0) }
         var outputs: [[Float]] = []
         for type in [MTLDispatchType.serial, .concurrent] {
-            let layer = try AttentionLayer(gpu: gpu, file: file, index: SmallModel.index, maxTokens: 512,
-                                           maxRows: rows)
+            let layer = try AttentionLayer(gpu: gpu, file: file, index: SmallModel.index, heads: heads,
+                                           maxTokens: 512, maxRows: rows)
             #expect(layer.workspace.attention.usesAccelerators(rows: rows) == (gpu.hasAccelerators && rows >= 6))
             let output = try gpu.buffer(bytes: rows * width * 4)
             let commands = try #require(queue.makeCommandBuffer())
@@ -111,7 +113,7 @@ private struct SeededFloats {
     @Test func fullCacheAndOddOffsetsAreErrors() throws {
         let gpu = try GPU()
         let layer = try AttentionLayer(gpu: gpu, file: SmallModel(seed: 4).open(), index: SmallModel.index,
-                                       maxTokens: 6, maxRows: 4)
+                                       heads: .qwen27B, maxTokens: 6, maxRows: 4)
         let stream = try CommandStream(gpu: gpu)
         let input = try gpu.buffer(bytes: 4 * width * 4 + 16), output = try gpu.buffer(bytes: 4 * width * 4 + 16)
         func encode(rows: Int, inputOffset: Int = 0, outputOffset: Int = 0) throws {
@@ -153,12 +155,55 @@ private struct SeededFloats {
             return floats(output)
         }
         let alone = try run(files.map {
-            try AttentionLayer(gpu: gpu, file: $0, index: SmallModel.index, maxTokens: 64, maxRows: 8)
+            try AttentionLayer(gpu: gpu, file: $0, index: SmallModel.index, heads: .qwen27B, maxTokens: 64, maxRows: 8)
         })
-        let workspace = try AttentionWorkspace(gpu: gpu, width: width, feedForwardWidth: SmallModel.feedForward,
+        let workspace = try AttentionWorkspace(gpu: gpu, heads: .qwen27B, width: width,
+                                               feedForwardWidth: SmallModel.feedForward,
                                                maxTokens: 64, maxRows: 8)
         let shared = try files.map { try AttentionLayer(workspace: workspace, file: $0, index: SmallModel.index) }
         #expect(try run(shared) == alone)
+    }
+
+    /// Two sizes in one process: both layers made first, then run in turns.
+    @Test(arguments: [5, 8])
+    func bothSizesInOneProcess(rows: Int) throws {
+        let gpu = try GPU()
+        let models = bothSizes.map { SmallModel(seed: 8, heads: $0) }
+        let layers = try models.map {
+            try AttentionLayer(gpu: gpu, file: $0.open(), index: SmallModel.index, heads: $0.heads, maxTokens: 64,
+                               maxRows: rows)
+        }
+        let stream = try CommandStream(gpu: gpu)
+        var random = SeededFloats(state: 2)
+        var states = models.map { _ in SmallModel.State() }
+        let output = try gpu.buffer(bytes: rows * width * 4)
+        for position in stride(from: 0, to: 3 * rows, by: rows) {
+            let inputs = (0..<rows).map { _ in (0..<width).map { _ in random.next() * 2 } }
+            let input = try inputs.flatMap { $0 }.withUnsafeBytes { try gpu.buffer(copying: $0) }
+            for (index, model) in models.enumerated() {
+                let expected = inputs.indices.flatMap {
+                    model.step(inputs[$0], position: position + $0, state: &states[index])
+                }
+                _ = try stream.run { e in
+                    try layers[index].encode(e, input: input, output: output, rows: rows, position: position)
+                }
+                let start = output.contents().bindMemory(to: Float.self, capacity: rows * width)
+                let ours = Array(UnsafeBufferPointer(start: start, count: rows * width))
+                let error = worstRow(ours, expected, columns: width)
+                #expect(error < 1.5e-3, "\(model.heads), \(rows) rows at \(position): \(error)")
+            }
+        }
+    }
+
+    /// A layer made for other head counts than the file's is refused.
+    @Test func aFileOfAnotherSizeIsRefused() throws {
+        let gpu = try GPU()
+        let file = try SmallModel(seed: 1, heads: .qwen9B).open()
+        #expect(throws: AttentionLayerError.wrongShape(tensor: "blk.3.attn_q.weight", expected: [width, 12288],
+                                                       found: [width, 8192])) {
+            try AttentionLayer(gpu: gpu, file: file, index: SmallModel.index, heads: .qwen27B, maxTokens: 16,
+                               maxRows: 4)
+        }
     }
 
     @Test func aFileWithAnotherRotaryBaseIsRefused() throws {
@@ -166,13 +211,14 @@ private struct SeededFloats {
         var model = SmallModel(seed: 5)
         model.rotaryBase = 1e6
         let file = try model.open()
-        let workspace = try AttentionWorkspace(gpu: gpu, width: SmallModel.width,
+        let workspace = try AttentionWorkspace(gpu: gpu, heads: .qwen27B, width: SmallModel.width,
                                                feedForwardWidth: SmallModel.feedForward, maxTokens: 16, maxRows: 4)
         #expect(throws: AttentionLayerError.wrongRotaryBase(file: 1e6, workspace: 1e7)) {
             try AttentionLayer(workspace: workspace, file: file, index: SmallModel.index)
         }
         // A workspace of its own takes the file's base.
-        let own = try AttentionLayer(gpu: gpu, file: file, index: SmallModel.index, maxTokens: 16, maxRows: 4)
+        let own = try AttentionLayer(gpu: gpu, file: file, index: SmallModel.index, heads: .qwen27B, maxTokens: 16,
+                                     maxRows: 4)
         #expect(own.workspace.rotaryBase == 1e6)
     }
 }

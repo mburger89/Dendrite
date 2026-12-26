@@ -10,8 +10,8 @@ enum GuessTime: ProofCommand {
     static let usage = """
         guess-time [--model PATH (default: $DENDRITE_MODEL)] [--turns N (default 2)] [--head quick|full|both]
           Loads the whole model without and with guessing, in turns, and times steps of 1, 5 and 512 rows with both
-          and drafts with guessing. `both` also takes the two heads in turns. Token ids are made up: only the times are
-          meant.
+          and drafts with guessing. `both` also takes the two heads in turns, and fails for a model whose output table
+          can't be scored quickly. Token ids are made up: only the times are meant.
         """
     static let valueOptions: Set<String> = ["--model", "--turns", "--head"]
     static let flags: Set<String> = []
@@ -52,7 +52,8 @@ enum GuessTime: ProofCommand {
             let all: [GuessingHead?] = [nil] + heads.map { $0 }
             for guessing in turn % 2 == 0 ? all : all.reversed() {
                 try autoreleasepool {
-                    try measure(gpu: gpu, file: file, guessing: guessing, record: record)
+                    try measure(gpu: gpu, file: file, guessing: guessing, comparing: heads.count > 1,
+                                record: record)
                 }
             }
         }
@@ -63,19 +64,20 @@ enum GuessTime: ProofCommand {
         }
     }
 
-    private static func measure(gpu: GPU, file: GGUFFile, guessing: GuessingHead?,
+    private static func measure(gpu: GPU, file: GGUFFile, guessing: GuessingHead?, comparing: Bool,
                                 record: (String, Double) -> Void) throws {
-        let which = guessing.map { "guessing on, \($0) head" } ?? "guessing off"
         let before = gpu.device.currentAllocatedSize
         // Two of this model do not fit beside each other: the one before has to be gone.
         guard before < 1 << 30 else { throw ProofFailure("Metal still holds \(before) bytes before a load") }
-        print("\(which): Metal holds \(before) bytes before the load")
+        print("guessing \(guessing == nil ? "off" : "on"): Metal holds \(before) bytes before the load")
         let clock = ContinuousClock()
         var loaded: QwenModel?
         let load = try clock.measure {
             loaded = try QwenModel(gpu: gpu, file: file, contextTokens: context, guessing: guessing)
         }
         guard let model = loaded else { return }
+        let head = try Write.headName(asked: guessing, used: model.guessingHead, comparing: comparing)
+        let which = head.map { "guessing on, \($0) head" } ?? "guessing off"
         record("load, \(which)", load / .seconds(1))
         print("\(which): Metal holds \(gpu.device.currentAllocatedSize - before) bytes more after the load")
         var next: Int32 = 1000

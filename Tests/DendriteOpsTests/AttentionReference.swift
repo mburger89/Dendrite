@@ -3,7 +3,7 @@ import Foundation
 
 /// The attention maths once more in plain Swift, as written in Tools/Check/CAPTURES.md and llama.cpp's qwen35 graph.
 enum Reference {
-    static let heads = 24, kvHeads = 4, width = 256, rotated = 64
+    static let kvHeads = 4, width = 256, rotated = 64
     static let base: Float = 1e7, epsilon: Float = 1e-6
 
     /// RMS norm of one head times its weight.

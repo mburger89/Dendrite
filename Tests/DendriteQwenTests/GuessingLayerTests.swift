@@ -47,7 +47,7 @@ private struct Draft {
 @Suite(.serialized) struct GuessingLayerTests {
     private let gpu: GPU
     private let file: GGUFFile
-    private let tiny = TinyModel(seed: 11, guessing: true)
+    private var tiny = TinyModel(seed: 11, guessing: true)
 
     init() throws {
         gpu = try GPU()
@@ -71,7 +71,7 @@ private struct Draft {
     /// norm written out here.
     private func states(_ tokens: [Int32]) throws -> [[Float]] {
         guard !tokens.isEmpty else { return [] }
-        let plain = try model(guessing: nil)
+        let plain = try model(guessing: nil, file: tiny.open())
         let trunk = try gpu.buffer(bytes: tokens.count * width * 4)
         plain.taps = [2: trunk]
         _ = try plain.step(tokens, scores: .none)
@@ -134,6 +134,19 @@ private struct Draft {
         #expect(model.canGuess)
         try read(model, prompt)
         try expectPlain(model, prompt: prompt, count: count)
+    }
+
+    /// The smaller models' head counts, after the larger's in the same process.
+    @Test func draftMatchesPlainSwiftWithSixteenHeads() throws {
+        var small = self
+        small.tiny = TinyModel(seed: 11, guessing: true, heads: .qwen9B)
+        let large = try model()
+        let model = try small.model(file: small.tiny.open())
+        let prompt = tokens(0..<30)
+        try read(large, prompt)
+        try small.read(model, prompt)
+        try small.expectPlain(model, prompt: prompt, count: 3)
+        try expectPlain(large, prompt: prompt, count: 3)
     }
 
     /// At the start, and after prompts that fill a step, or go one over it.

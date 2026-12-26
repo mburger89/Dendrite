@@ -1,5 +1,7 @@
 // A quick output head for guesses: the whole output table at one bit a weight picks candidates, whose exact rows are then
 // scored. A guess may be wrong without harm, so the picking is allowed to be rough; the exact rows make the last choice.
+// The output table is Q6_K or BF16. Only making the reduced table and the exact rows read it: the build takes the format
+// as a function constant, and each format has an exact kernel of its own.
 //
 // The reduced table is the output table less its mean row (which moves every score of a state alike, so picks stay),
 // each row turned in runs of 256 (fixed random signs, then a Walsh-Hadamard transform, which spreads a few large weights
@@ -30,17 +32,32 @@ struct quick_shape {
 
 // ---------------------------------------------------------------------------------------------- building the table
 
+constant int quick_type [[function_constant(0)]];  // the TensorType of the output table
+constant int QUICK_Q6_K = 14, QUICK_BF16 = 30;
+// The largest half. BF16 has a float's range, so a block's scale can be beyond it, and would be infinity as a half.
+// Held at the end instead: the block counts for less than it should in the scan, which can only cost a guess.
+constant constexpr float quick_half_end = 65504.0f;
+
+// The 256 weights of run `at` of the table, counted in runs from its start.
+__attribute__((always_inline)) static inline void quick_unpack(device const uchar *weights, ulong at, thread float *w) {
+    if (quick_type == QUICK_Q6_K) {
+        dnr_q6_unpack(((device const dnr_q6_block *)weights)[at], w);
+    } else if (quick_type == QUICK_BF16) {
+        device const ushort *mine = (device const ushort *)weights + at * 256;
+        for (uint i = 0; i < 256; i++) w[i] = dnr_bf16(mine[i]);
+    }
+}
+
 // Grid: chunks x runs. Each thread sums its chunk of rows over one block of 256 weights.
 kernel void quick_mean_chunks(device const uchar *weights [[buffer(0)]],
                               device float *partial [[buffer(1)]],
                               constant quick_shape &shape [[buffer(2)]],
                               constant uint &per_chunk [[buffer(3)]],
                               uint2 at [[thread_position_in_grid]]) {
-    device const dnr_q6_block *blocks = (device const dnr_q6_block *)weights;
     float sum[256], w[256];
     for (uint i = 0; i < 256; i++) sum[i] = 0;
     for (uint t = at.x * per_chunk; t < min((at.x + 1) * per_chunk, shape.tokens); t++) {
-        dnr_q6_unpack(blocks[ulong(t) * shape.runs + at.y], w);
+        quick_unpack(weights, ulong(t) * shape.runs + at.y, w);
         for (uint i = 0; i < 256; i++) sum[i] += w[i];
     }
     device float *out = partial + (ulong(at.x) * shape.runs + at.y) * 256;
@@ -69,7 +86,7 @@ kernel void quick_rows(device const uchar *weights [[buffer(0)]],
     uint token = at.x, run = at.y, brick = token / 32, lane = token % 32;
     float v[256];
     if (token < shape.tokens) {
-        dnr_q6_unpack(((device const dnr_q6_block *)weights)[ulong(token) * shape.runs + run], v);
+        quick_unpack(weights, ulong(token) * shape.runs + run, v);
         for (uint i = 0; i < 256; i++) {
             float x = v[i] - mean[run * 256 + i];
             v[i] = (signs[run * 8 + i / 32] >> (i % 32)) & 1 ? -x : x;
@@ -90,7 +107,7 @@ kernel void quick_rows(device const uchar *weights [[buffer(0)]],
     device uchar *block = table + (ulong(brick) * shape.runs + run) * quick_block_bytes;
     float total = 0;
     for (uint i = 0; i < 256; i++) total += fabs(v[i]);
-    ((device half *)block)[lane] = half(total / 256.0f);
+    ((device half *)block)[lane] = half(min(total / 256.0f, quick_half_end));
     for (uint w = 0; w < 8; w++) {
         uint word = 0;
         for (uint i = 0; i < 32; i++) word |= uint(v[32 * w + i] < 0) << i;
@@ -283,6 +300,25 @@ kernel void quick_exact(device const uchar *weights [[buffer(0)]],
             total += float(scales[2 * quarter]) * s;
         }
         sum += dnr_half(*(device const ushort *)(w + 208)) * total;
+    }
+    float total = simd_sum(sum);
+    if (lane == 0) exact[candidate] = total;
+}
+
+// The same for a BF16 row, which is the weights themselves: a unit is 32 of them, and a row a multiple of 32.
+kernel void quick_exact_bf16(device const uchar *weights [[buffer(0)]],
+                             device const float *x [[buffer(1)]],
+                             device const uint *list [[buffer(2)]],
+                             device float *exact [[buffer(3)]],
+                             constant quick_shape &shape [[buffer(4)]],
+                             uint candidate [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    device const ushort *mine = (device const ushort *)weights + ulong(list[candidate]) * shape.runs * 256;
+    float sum = 0;
+    for (uint unit = lane; unit < shape.runs * 8; unit += 32) {
+        device const packed_ushort4 *w = (device const packed_ushort4 *)(mine + 32 * unit);
+        device const packed_float4 *xb = (device const packed_float4 *)x + 8 * unit;
+        for (uint i = 0; i < 8; i++) sum += dot(dnr_row_bf16(w + i), float4(xb[i]));
     }
     float total = simd_sum(sum);
     if (lane == 0) exact[candidate] = total;

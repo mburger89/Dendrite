@@ -50,6 +50,7 @@ final class LlamaGuessingModel: SteppedModel {
 
     /// `guesses` is the most of them in a round, and also how far the model can roll back; 0 loads no MTP layer.
     init(path: String, plan: GuessPlan, guesses: Int) throws {
+        if guesses > 0 { _ = try ModelShape(path: path).guesses(asked: true) }
         llama_log_set({ level, text, _ in
             guard level.rawValue >= GGML_LOG_LEVEL_WARN.rawValue, let text else { return }
             fputs(text, stderr)

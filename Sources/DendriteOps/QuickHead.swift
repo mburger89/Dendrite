@@ -21,15 +21,32 @@ public final class QuickHead {
     public private(set) var buildTimes: [GPUTime] = []
 
     private let weights: WeightMatrix
+    /// The kernel that scores candidates from rows of this table's format.
+    private let exactKernel: String
     private var shape: Shape
     private let library: KernelLibrary
     private let signs, table, planes, blocks, scores, best, top, histogram, last, count, list, arguments, exact, picked: any MTLBuffer
 
-    /// Builds the reduced table from `weights`, a Q6_K matrix whose rows are a multiple of 1024 weights long. All the
-    /// pipelines are made here, so that encoding a guess makes nothing.
+    /// The exact kernel for a table of this type, or nil for a type the head cannot read.
+    private static func exactKernel(_ type: TensorType) -> String? {
+        switch type {
+        case .q6_K: "quick_exact"
+        case .bf16: "quick_exact_bf16"
+        default: nil
+        }
+    }
+
+    /// Whether the head can be built over `weights`: Q6_K or BF16, in rows of a multiple of 1024 weights.
+    public static func takes(_ weights: WeightMatrix) -> Bool {
+        exactKernel(weights.type) != nil && weights.inputs % 1024 == 0
+    }
+
+    /// Builds the reduced table from `weights`, a matrix that `takes` says yes to. All the pipelines are made here, so
+    /// that encoding a guess makes nothing.
     public init(gpu: GPU, weights: WeightMatrix) throws {
-        guard weights.type == .q6_K else { throw MatMulError.unsupportedType(weights.type) }
-        guard weights.inputs % 1024 == 0 else { throw MatMulError.badArguments("quick head over \(weights.name)") }
+        guard let exactKernel = Self.exactKernel(weights.type) else { throw MatMulError.unsupportedType(weights.type) }
+        guard Self.takes(weights) else { throw MatMulError.badArguments("quick head over \(weights.name)") }
+        self.exactKernel = exactKernel
         self.weights = weights
         tokens = weights.outputs
         let runs = weights.inputs / 256
@@ -57,7 +74,7 @@ public final class QuickHead {
         picked = try gpu.buffer(bytes: 8)
         try build(gpu: gpu)
         for name in ["quick_state", "quick_top", "quick_histogram", "quick_threshold", "quick_gather",
-                     "quick_arguments", "quick_exact", "quick_pick"] {
+                     "quick_arguments", exactKernel, "quick_pick"] {
             _ = try pipeline(name)
         }
         try MatMulRow.check(pipeline("quick_scan"), threads: 32)
@@ -98,7 +115,10 @@ public final class QuickHead {
         let partial = try gpu.scratchBuffer(bytes: chunks * weights.inputs * 4)
         let mean = try gpu.scratchBuffer(bytes: weights.inputs * 4)
         let stream = try CommandStream(gpu: gpu)
-        let sum = try pipeline("quick_mean_chunks"), divide = try pipeline("quick_mean"), rows = try pipeline("quick_rows")
+        // The two kernels that read the table are made for its format.
+        let format = [0: Int32(weights.type.rawValue)]
+        let sum = try library.pipeline("quick_mean_chunks", constants: format), divide = try pipeline("quick_mean")
+        let rows = try library.pipeline("quick_rows", constants: format)
         buildTimes = []
         buildTimes.append(try stream.run { e in
             e.setComputePipelineState(sum)
@@ -170,7 +190,7 @@ public final class QuickHead {
 
     /// Scores the listed candidates exactly against the state and picks the best.
     public func encodeExact(_ e: any MTLComputeCommandEncoder, state: any MTLBuffer, offset: Int) throws {
-        e.setComputePipelineState(try pipeline("quick_exact"))
+        e.setComputePipelineState(try pipeline(exactKernel))
         e.setBuffer(weights.buffer, offset: weights.offset, index: 0)
         e.setBuffer(state, offset: offset, index: 1)
         e.setBuffer(list, offset: 0, index: 2)

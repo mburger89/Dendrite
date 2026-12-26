@@ -19,6 +19,17 @@ struct WriteCommandTests {
         #expect(throws: ProofFailure.self) { try Write.head(["--head", "half"]) }
     }
 
+    /// A model whose output table the quick head cannot reduce is asked for quick and scores with the full one: no
+    /// command may call that quick.
+    @Test func theNameIsOfTheHeadTheModelUses() throws {
+        #expect(try Write.headName(asked: .quick, used: .quick) == "quick")
+        #expect(try Write.headName(asked: .full, used: .full) == "full")
+        #expect(try Write.headName(asked: .quick, used: .full) == "full")
+        #expect(try Write.headName(asked: nil, used: nil) == nil)
+        #expect(try Write.headName(asked: .quick, used: .quick, comparing: true) == "quick")
+        #expect(throws: ProofFailure.self) { try Write.headName(asked: .quick, used: .full, comparing: true) }
+    }
+
     @Test func guessTimeHeadTakesFullQuickOrBoth() throws {
         #expect(try GuessTime.heads([]) == [.quick])
         #expect(try GuessTime.heads(["--head", "full"]) == [.full])

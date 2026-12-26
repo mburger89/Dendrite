@@ -34,11 +34,11 @@ public final class AttentionWorkspace {
         case ffnOut = "ffn_out"
     }
 
-    static let heads = 24
     static let headWidth = 256
     static let keyWidth = KVCache.kvHeads * KVCache.headWidth
 
     let shared: LayerWorkspace
+    public var heads: HeadCounts { shared.heads }
     public var width: Int { shared.width }
     public var feedForwardWidth: Int { shared.feedForwardWidth }
     public var maxRows: Int { shared.maxRows }
@@ -49,10 +49,11 @@ public final class AttentionWorkspace {
     var kRaw: any MTLBuffer { shared.smallFirst }
     var vRaw: any MTLBuffer { shared.smallSecond }
 
-    public convenience init(gpu: GPU, width: Int = 5120, feedForwardWidth: Int = 17408, maxTokens: Int,
+    public convenience init(gpu: GPU, heads: HeadCounts, width: Int = 5120, feedForwardWidth: Int = 17408,
+                            maxTokens: Int,
                             maxRows: Int = 512, rotaryBase: Float = 1e7,
                             tuning: AttentionTuning = AttentionTuning()) throws {
-        try self.init(shared: LayerWorkspace(gpu: gpu, width: width, feedForwardWidth: feedForwardWidth,
+        try self.init(shared: LayerWorkspace(gpu: gpu, heads: heads, width: width, feedForwardWidth: feedForwardWidth,
                                              maxRows: maxRows),
                       maxTokens: maxTokens, rotaryBase: rotaryBase, tuning: tuning)
     }
@@ -62,8 +63,9 @@ public final class AttentionWorkspace {
         self.shared = shared
         self.maxTokens = maxTokens
         self.rotaryBase = rotaryBase
-        prepare = try QueryKeyPrepare(gpu: shared.gpu, maxTokens: maxTokens, rotaryBase: rotaryBase)
-        attention = try Attention(gpu: shared.gpu, maxRows: shared.maxRows, tuning: tuning)
+        prepare = try QueryKeyPrepare(gpu: shared.gpu, heads: shared.heads, maxTokens: maxTokens,
+                                      rotaryBase: rotaryBase)
+        attention = try Attention(gpu: shared.gpu, heads: shared.heads, maxRows: shared.maxRows, tuning: tuning)
     }
 
     /// The path the layers' multiplies take for a step of so many rows, when none is forced.
@@ -74,8 +76,8 @@ public final class AttentionWorkspace {
     /// How many values a row of this step has.
     public func columns(_ step: Step) -> Int {
         switch step {
-        case .qg: Self.heads * Self.headWidth * 2
-        case .q, .gated: Self.heads * Self.headWidth
+        case .qg: heads.query * Self.headWidth * 2
+        case .q, .gated: heads.query * Self.headWidth
         case .attnNorm, .attnOut, .attnResidual, .postNorm, .ffnOut: width
         case .ffnGate, .ffnUp, .ffnSwiglu: feedForwardWidth
         }
@@ -128,7 +130,8 @@ public final class AttentionLayer {
 
     /// This makes a workspace of its own, about 200 MB at 512 rows. With more than one layer, make one
     /// `AttentionWorkspace` and use the other initialiser.
-    public convenience init(gpu: GPU, file: GGUFFile, index: Int, maxTokens: Int, maxRows: Int = 512,
+    public convenience init(gpu: GPU, file: GGUFFile, index: Int, heads: HeadCounts, maxTokens: Int,
+                            maxRows: Int = 512,
                             tuning: AttentionTuning = AttentionTuning()) throws {
         let norm = try file.tensor("blk.\(index).attn_norm.weight")
         let gate = try file.tensor("blk.\(index).ffn_gate.weight")
@@ -137,7 +140,8 @@ public final class AttentionLayer {
         }
         var rotaryBase: Float = 1e7
         if case .float(let value) = file.metadata["qwen35.rope.freq_base"] { rotaryBase = Float(value) }
-        try self.init(workspace: AttentionWorkspace(gpu: gpu, width: norm.shape[0], feedForwardWidth: gate.shape[1],
+        try self.init(workspace: AttentionWorkspace(gpu: gpu, heads: heads, width: norm.shape[0],
+                                                    feedForwardWidth: gate.shape[1],
                                                     maxTokens: maxTokens, maxRows: maxRows, rotaryBase: rotaryBase,
                                                     tuning: tuning),
                       file: file, index: index)
@@ -152,7 +156,7 @@ public final class AttentionLayer {
         let gpu = workspace.shared.gpu
         let prefix = "blk.\(index)."
         let width = workspace.width, ff = workspace.feedForwardWidth
-        let heads = AttentionWorkspace.heads, headWidth = AttentionWorkspace.headWidth
+        let heads = workspace.heads.query, headWidth = AttentionWorkspace.headWidth
         let keyWidth = AttentionWorkspace.keyWidth
 
         func vector(_ name: String, _ length: Int) throws -> any MTLBuffer {
