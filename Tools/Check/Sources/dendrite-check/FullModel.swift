@@ -169,7 +169,7 @@ final class FullModel {
                 var pos = llama_pos(position + i)
                 llama_batch_ext_set_pos(drafterBatch, index, &pos)
                 llama_batch_ext_set_output_logits(drafterBatch, index, scores)
-                let row = llama_embd(data: rows.baseAddress! + i * width, n_rows: 1, n_embd: width)
+                let row = llama_embd(data: rows.base + i * width, n_rows: 1, n_embd: width)
                 guard llama_batch_ext_set_embd_state(drafterBatch, index, row) else { throw CheckError("batch refused a state") }
             }
             guard llama_process(drafter, LLAMA_PROCESS_TYPE_DECODE, drafterBatch) == 0 else { throw CheckError("MTP decode failed") }

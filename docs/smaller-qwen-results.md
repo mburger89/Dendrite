@@ -365,3 +365,29 @@ asks. No line shows ours over 1 % longer by more than that spread.
 - llama.cpp's many-row rounding is shown for two matrices of the 4B. It was not reported to llama.cpp.
 - llama.cpp's ordinary guesses still fail on the 27B Q4_K_M.
 - Half-precision arithmetic leaves single rows up to 1.5e-3 from float on the new files (the 27B IQ4_XS: 1.2e-3).
+
+## After this work: one-token steps
+
+One change to plain writing, made after all the figures above, which are left as they were measured.
+
+For one token, a row of a Q5_K or Q6_K matrix is now shared among eight simdgroups instead of three (six for Q5_K at
+4096 inputs) at the widths where that was faster. Measured on an M6 with `dendrite-proof matmul --path row` on one
+matrix, the old and the new number in turns (old, new, new, old, new, old, old, new), GPU time, mean of four turns; no
+turn of one overlapped a turn of the other:
+
+| matrix | type, inputs | three | new | change |
+| --- | --- | --: | --: | --: |
+| Qwen3.5 4B, `attn_qkv` | Q5_K, 2560 | 0.0943 ms | 0.0890 ms (8) | -5.7 % |
+| Qwen3.5 4B, `ssm_out` | Q5_K, 4096 | 0.0493 ms | 0.0474 ms (6) | -3.9 % |
+| Qwen3.5 4B, `ffn_down` | Q6_K, 9216 | 0.1259 ms | 0.1219 ms (8) | -3.2 % |
+| Qwen3.8 27B Q4_K_M, `ffn_down` | Q6_K, 17408 | 0.473 ms | 0.458 ms (8) | -3.3 % |
+
+Q6_K at 2560 gained 1.2 %, too little to change. IQ4_XS and every width of 5120 are as before.
+
+In a whole token of the 4B Q4_K_M file the gain is about 1 %, at the edge of what the timing can tell
+(`dendrite-proof speed --part write`, the same 200 tokens from both, two runs of eight turns: GPU time -0.7 % and
+-1.1 %). The whole token of the 27B file was not timed.
+
+The order in which a row is added up depends on the split, so the last bits of answers from the 4B Q4_K_M and 27B
+Q4_K_M files differ from before. `dendrite-proof compare --steps 512,8,1` passes on both, with the same shares of equal
+picks as before.

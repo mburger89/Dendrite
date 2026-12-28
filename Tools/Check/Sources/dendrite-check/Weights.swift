@@ -53,7 +53,7 @@ final class ModelFile {
         data.withUnsafeBytes { bytes in
             out.withUnsafeMutableBufferPointer { values in
                 for (i, row) in rows.enumerated() {
-                    convert(bytes.baseAddress! + Int(row) * rowBytes, values.baseAddress! + i * width, Int64(width))
+                    convert(bytes.base + Int(row) * rowBytes, values.base + i * width, Int64(width))
                 }
             }
         }
@@ -89,7 +89,10 @@ final class ModelFile {
 /// One copy of a set of weight matrices on the GPU.
 struct Weights {
     let tensors: [String: Tensor]
-    subscript(name: String) -> Tensor { tensors[name]! }
+    subscript(name: String) -> Tensor {
+        guard let tensor = tensors[name] else { preconditionFailure("no weight \(name)") }
+        return tensor
+    }
 
     /// `copies` separate copies of the named tensors, so that repeats of a timing read different memory.
     static func load(_ file: ModelFile, _ names: [String], copies: Int, into store: Store, _ metal: Metal) throws -> [Weights] {
@@ -106,7 +109,8 @@ struct Weights {
         for name in names {
             let data = try file.data(name)
             for set in sets {
-                data.withUnsafeBytes { ggml_backend_tensor_set(set[name]!, $0.baseAddress, 0, $0.count) }
+                let tensor = try require(set[name], "no tensor \(name)")
+                data.withUnsafeBytes { ggml_backend_tensor_set(tensor, $0.baseAddress, 0, $0.count) }
             }
         }
         return sets.map { Weights(tensors: $0) }

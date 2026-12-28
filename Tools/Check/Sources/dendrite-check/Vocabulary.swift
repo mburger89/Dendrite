@@ -80,7 +80,7 @@ func countList(modelPath: String, directories: [URL], size: Int, out: URL) throw
                                                               options: [.skipsHiddenFiles]), "cannot read \(directory.lastPathComponent)")
         for case let url as URL in walk where kinds.contains(url.pathExtension.lowercased()) {
             // A file that is not text, or a generated one of over 1 MB, would only skew the counts.
-            guard let data = try? Data(contentsOf: url), data.count > 0, data.count <= 1_000_000,
+            guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 1_000_000,
                   let text = String(data: data, encoding: .utf8) else { continue }
             var ids = [llama_token](repeating: 0, count: data.count + 8)
             let n = llama_tokenize(vocabulary, text, Int32(data.count), &ids, Int32(ids.count), false, false)

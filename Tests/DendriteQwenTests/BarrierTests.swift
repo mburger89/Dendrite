@@ -27,7 +27,7 @@ private final class RecordingEncoder: NSObject {
     /// The same object seen as an encoder: Metal's protocol is an Objective-C one, so messages find the methods here.
     var encoder: any MTLComputeCommandEncoder { unsafeBitCast(self, to: (any MTLComputeCommandEncoder).self) }
 
-    override func forwardingTarget(for selector: Selector!) -> Any? { real }
+    override func forwardingTarget(for selector: Selector?) -> Any? { real }
 
     @objc(setComputePipelineState:) func setPipeline(_ state: any MTLComputePipelineState) {
         bound = [:]  // Every operation binds all it uses after setting its pipeline.

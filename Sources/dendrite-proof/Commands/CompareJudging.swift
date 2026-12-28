@@ -272,7 +272,7 @@ func judgeStep(_ texts: [TextCase]) throws -> StepJudgement {
     let unaccepted = differences.filter { !$0.accepted }.count
     if unaccepted > 0 { failures.append("\(unaccepted) different picks that are not accepted") }
     let off = abs(total.ours - total.single) / abs(total.single)
-    if logs.single.count > 0, !(off <= CompareLimits.meanLogProbability) {
+    if !logs.single.isEmpty, !(off <= CompareLimits.meanLogProbability) {
         failures.append(String(format: "mean log-probability %.6f, %.3f %% from the single reading's %.6f", total.ours, off * 100, total.single))
     }
     return StepJudgement(positions: positions, equalShares: shares, differences: differences, scoreDifferences: spreads,

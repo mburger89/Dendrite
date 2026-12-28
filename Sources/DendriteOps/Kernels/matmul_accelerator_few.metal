@@ -252,7 +252,9 @@ template [[host_name("matmul_few_layout_bf16")]] [[kernel]] void matmul_few_layo
                                                                                          uint);
 
 // The end of both kernels below: adds the simdgroups' parts and writes the tile's results.
+// Inlined by force: left to itself the compiler makes it a function of its own, which it was not before.
 template <int M, typename Sums>
+__attribute__((always_inline))
 static inline void few_add(thread Sums &c, device float *y, constant few_args &args, threadgroup float *parts,
                            uint tile, uint sg, uint sgs, uint tid, uint threads) {
     FEW_UNROLL for (ushort i = 0; i < c.get_capacity(); i++) {

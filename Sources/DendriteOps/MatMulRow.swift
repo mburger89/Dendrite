@@ -9,7 +9,6 @@ final class MatMulRow: MatMulKernel {
 
     /// The simdgroups that share one output row. Three read the weights of one token about 3 % faster than one, on an M6.
     static let simdgroups = 3
-    private static let threads = 32 * simdgroups
 
     /// The matrix kernels share their work among simdgroups of exactly 32 lanes, in threadgroups of `threads`.
     static func checkPipeline(simdWidth: Int, mostThreads: Int, threads: Int) throws(GPUError) {
@@ -37,12 +36,15 @@ final class MatMulRow: MatMulKernel {
     }
 
     /// The simdgroups that share one output of a matrix of this type and width. Timed on an M6: Q4_K at 2560, 4096 and
-    /// 5120, Q8_0 at 4096 and 12288, BF16 at 4096. Q8_0 at 2560, which only a very small matrix has, was not timed. Where
-    /// nothing was clearly faster than three, it is three, as for the older formats. Eight are about 3 % faster than
-    /// three for Q8_0 and Q4_K at 4096, two about 8 % for Q4_K at 2560.
+    /// 5120, Q5_K at 2560 and 4096, Q6_K at 2560, 9216 and 17408, Q8_0 at 4096 and 12288, BF16 at 4096. Q8_0 at 2560,
+    /// which only a very small matrix has, was not timed. Where nothing was clearly faster than three, it is three.
+    /// Eight are about 3 % faster than three for Q8_0 and Q4_K at 4096, for Q6_K at 9216 and 17408, and about 6 % for
+    /// Q5_K at 2560; six about 4 % for Q5_K at 4096; two about 8 % for Q4_K at 2560. At most eight: the kernel adds up
+    /// that many parts.
     static func simdgroups(_ type: TensorType, inputs: Int) -> Int {
         switch (type, inputs) {
-        case (.q8_0, 4096), (.q4_K, 4096): 8
+        case (.q8_0, 4096), (.q4_K, 4096), (.q5_K, 2560), (.q6_K, 9216), (.q6_K, 17408): 8
+        case (.q5_K, 4096): 6
         case (.q4_K, 2560): 2
         default: simdgroups
         }
@@ -74,19 +76,27 @@ final class MatMulRow: MatMulKernel {
             try Self.check(pipeline, threads: Self.threadsPerRow(w, pipeline))
             return pipeline
         }
-        // Every packed type is shared among the threadgroup's threads in units of 32 weights. F32 rows are of any
-        // width and use neither of the two numbers about units.
         switch w.type {
         case .f32, .q5_K, .q6_K, .iq4_XS: break
         default: throw MatMulError.unsupportedType(w.type)
         }
-        let units = w.inputs / 32, threads = Self.threads
-        let pipeline = try library.pipeline("matmul_row", constants: [
-            0: Int32(w.type.rawValue), 1: Int32((units + threads - 1) / threads), 2: units % threads == 0 ? 1 : 0,
-            3: Int32(Self.simdgroups),
-        ])
-        try Self.check(pipeline, threads: threads)
+        let wanted = Self.simdgroups(w.type, inputs: w.inputs)
+        var pipeline = try firstRows(w, simdgroups: wanted)
+        if Self.simdgroups(wanted, mostThreads: pipeline.maxTotalThreadsPerThreadgroup) != wanted {
+            pipeline = try firstRows(w, simdgroups: Self.simdgroups)
+        }
+        try Self.check(pipeline, threads: Self.threadsPerRow(w, pipeline))
         return pipeline
+    }
+
+    /// The first row kernel, with the split built in. Every packed type is shared among the threadgroup's threads in
+    /// units of 32 weights. F32 rows are of any width and use neither of the two numbers about units.
+    private func firstRows(_ w: WeightMatrix, simdgroups: Int) throws -> any MTLComputePipelineState {
+        let units = w.inputs / 32, threads = 32 * simdgroups
+        return try library.pipeline("matmul_row", constants: [
+            0: Int32(w.type.rawValue), 1: Int32((units + threads - 1) / threads), 2: units % threads == 0 ? 1 : 0,
+            3: Int32(simdgroups),
+        ])
     }
 
     func encode(_ e: any MTLComputeCommandEncoder, _ w: WeightMatrix, input: any MTLBuffer, inputOffset: Int,
@@ -108,6 +118,7 @@ final class MatMulRow: MatMulKernel {
             }
             return
         }
+        let threads = Self.threadsPerRow(w, pipeline)
         e.setComputePipelineState(pipeline)
         e.setBuffer(w.buffer, offset: w.offset, index: 0)
         e.setBytes(&inputs, length: 4, index: 3)
@@ -116,7 +127,7 @@ final class MatMulRow: MatMulKernel {
             e.setBuffer(input, offset: inputOffset + row * w.inputs * 4, index: 1)
             e.setBuffer(output, offset: outputOffset + row * w.outputs * 4, index: 2)
             e.dispatchThreadgroups(MTLSize(width: w.outputs, height: 1, depth: 1),
-                                   threadsPerThreadgroup: MTLSize(width: Self.threads, height: 1, depth: 1))
+                                   threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
         }
     }
 }

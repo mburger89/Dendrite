@@ -49,8 +49,8 @@ final class Collector: @unchecked Sendable {
 
     /// `row[t]` is the score of token `first + t` for `state`. Different states may be offered at the same time.
     func offer(state: Int, row: UnsafePointer<Float>, count: Int, first: Int) {
-        let heap = s.baseAddress! + state * size
-        let names = i.baseAddress! + state * size
+        let heap = s.base + state * size
+        let names = i.base + state * size
         for t in 0..<count where row[t] > heap[0] {
             let score = row[t]
             var at = 0
@@ -231,7 +231,7 @@ struct Table {
 
     func read(_ first: Int, _ count: Int, into out: UnsafeMutablePointer<Float>) {
         data.withUnsafeBytes { bytes in
-            nonisolated(unsafe) let base = bytes.baseAddress!
+            nonisolated(unsafe) let base = bytes.base
             nonisolated(unsafe) let target = out
             let convert = toFloat, rowBytes = rowBytes
             DispatchQueue.concurrentPerform(iterations: count) { r in
@@ -338,7 +338,7 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
     defer { block.deallocate(); scores.deallocate() }
 
     func offer(_ collector: Collector, _ scores: UnsafeMutableBufferPointer<Float>, first: Int, count: Int) {
-        nonisolated(unsafe) let base = UnsafePointer(scores.baseAddress!)
+        nonisolated(unsafe) let base = UnsafePointer(scores.base)
         DispatchQueue.concurrentPerform(iterations: n) { s in
             collector.offer(state: s, row: base + s * blockTokens, count: count, first: first)
         }
@@ -364,7 +364,7 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
     var turnedStates = states
     if coarse.contains(where: \.turned) {
         turnedStates.withUnsafeMutableBufferPointer { all in
-            nonisolated(unsafe) let base = all.baseAddress!
+            nonisolated(unsafe) let base = all.base
             DispatchQueue.concurrentPerform(iterations: n) { s in turn(base + s * width) }
         }
     }
@@ -383,10 +383,10 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
     if coarse.contains(where: \.centred) {
         for first in stride(from: 0, to: v, by: blockTokens) {
             let count = min(blockTokens, v - first)
-            table.read(first, count, into: block.baseAddress!)
+            table.read(first, count, into: block.base)
             for c in 0..<width {
                 var total: Float = 0
-                vDSP_sve(block.baseAddress! + c, width, &total, vDSP_Length(count))
+                vDSP_sve(block.base + c, width, &total, vDSP_Length(count))
                 rowMean[c] += total / Float(v)
             }
         }
@@ -401,18 +401,18 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
     for first in stride(from: 0, to: v, by: blockTokens) {
         let count = min(blockTokens, v - first)
         let reading = Date()
-        table.read(first, count, into: block.baseAddress!)
+        table.read(first, count, into: block.base)
         readTime -= reading.timeIntervalSinceNow
-        multiply(states, width, block.baseAddress!, width, transposeB: true, rows: n, inner: width, columns: count,
-                 into: scores.baseAddress!, blockTokens)
+        multiply(states, width, block.base, width, transposeB: true, rows: n, inner: width, columns: count,
+                 into: scores.base, blockTokens)
         offer(exact, scores, first: first, count: count)
         if first < firstTokensCount { offer(low, scores, first: first, count: min(count, firstTokensCount - first)) }
         let began = Date()
-        cblas_ssyrk(CblasRowMajor, CblasUpper, CblasTrans, int(width), int(count), 1, block.baseAddress!, int(width), 1, &gram, int(width))
+        cblas_ssyrk(CblasRowMajor, CblasUpper, CblasTrans, int(width), int(count), 1, block.base, int(width), 1, &gram, int(width))
         gramTime -= began.timeIntervalSinceNow
         for c in 0..<width {
             var total: Float = 0
-            vDSP_sve(block.baseAddress! + c, width, &total, vDSP_Length(count))
+            vDSP_sve(block.base + c, width, &total, vDSP_Length(count))
             sum[c] += total
         }
         for (number, candidate) in coarse.enumerated() {
@@ -424,14 +424,14 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
                 var row = [Float](repeating: 0, count: width)
                 for c in 0..<width { row[c] = from[r * width + c] - (centred ? mean[c] : 0) }
                 row.withUnsafeMutableBufferPointer { row in
-                    if turned { turn(row.baseAddress!) }
+                    if turned { turn(row.base) }
                     quantized(UnsafeBufferPointer(row), block: size, bits: bits,
                               into: UnsafeMutableBufferPointer(rebasing: to[(r * width)..<((r + 1) * width)]))
                 }
             }
             buildTimes[number] -= building.timeIntervalSinceNow
-            multiply(prepared[number], width, reduced.baseAddress!, width, transposeB: true, rows: n, inner: width, columns: count,
-                     into: scores.baseAddress!, blockTokens)
+            multiply(prepared[number], width, reduced.base, width, transposeB: true, rows: n, inner: width, columns: count,
+                     into: scores.base, blockTokens)
             offer(candidate.collector, scores, first: first, count: count)
         }
     }
@@ -506,7 +506,7 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
                 for k in 0..<width {
                     var factor = powf(max(values[k], lift * 0.5), p)
                     scaled.withUnsafeMutableBufferPointer { b in
-                        let row = b.baseAddress! + k * width
+                        let row = b.base + k * width
                         vDSP_vsmul(row, 1, &factor, row, 1, vDSP_Length(width))
                     }
                 }
@@ -569,23 +569,23 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
     let centredBlock = buffer(blockTokens * width)
     for first in stride(from: 0, to: v, by: blockTokens) {
         let count = min(blockTokens, v - first)
-        table.read(first, count, into: block.baseAddress!)
+        table.read(first, count, into: block.base)
         for r in 0..<count {
-            vDSP_vsub(mean, 1, block.baseAddress! + r * width, 1, centredBlock.baseAddress! + r * width, 1, vDSP_Length(width))
+            vDSP_vsub(mean, 1, block.base + r * width, 1, centredBlock.base + r * width, 1, vDSP_Length(width))
         }
         for (p, projection) in projections.enumerated() {
             let m = members[p].count
-            multiply(projection.centred ? centredBlock.baseAddress! : block.baseAddress!, width, projection.left, topRank, transposeB: false,
-                     rows: count, inner: width, columns: topRank, into: projected.baseAddress!, topRank)
-            multiply(projected.baseAddress!, topRank, turn, topRank, transposeB: false, rows: count, inner: topRank, columns: topRank,
-                     into: turnedTable.baseAddress!, topRank)
+            multiply(projection.centred ? centredBlock.base : block.base, width, projection.left, topRank, transposeB: false,
+                     rows: count, inner: width, columns: topRank, into: projected.base, topRank)
+            multiply(projected.base, topRank, turn, topRank, transposeB: false, rows: count, inner: topRank, columns: topRank,
+                     into: turnedTable.base, topRank)
             let name = projection.name.components(separatedBy: " fit ")[0]
             var kinds: [(String, Int, Bool)] = more ? [("4-bit rotated", 4, true)] : [("8-bit", 8, false), ("4-bit", 4, false), ("4-bit rotated", 4, true)]
             if name == "centred" { kinds.append(("float", 32, false)) }
             for (label, bits, rotate) in kinds {
                 let source = rotate ? turnedTable : projected
                 if bits == 32 {
-                    stored.baseAddress!.update(from: source.baseAddress!, count: count * topRank)
+                    stored.base.update(from: source.base, count: count * topRank)
                 } else {
                     nonisolated(unsafe) let from = source, to = stored
                     // 8 bits: one scale to a row (of each level of 256). 4 bits: one to 32 weights.
@@ -598,12 +598,12 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
                 var done = 0
                 for rank in ranks {
                     q.withUnsafeBufferPointer { q in
-                        multiply(q.baseAddress! + done, topRank, stored.baseAddress! + done, topRank, transposeB: true, rows: m,
-                                 inner: rank - done, columns: count, into: scores.baseAddress!, blockTokens, add: done > 0)
+                        multiply(q.base + done, topRank, stored.base + done, topRank, transposeB: true, rows: m,
+                                 inner: rank - done, columns: count, into: scores.base, blockTokens, add: done > 0)
                     }
                     done = rank
                     let collector = variant("\(name) \(label)", rank).collector
-                    nonisolated(unsafe) let base = UnsafePointer(scores.baseAddress!)
+                    nonisolated(unsafe) let base = UnsafePointer(scores.base)
                     let list = members[p]
                     DispatchQueue.concurrentPerform(iterations: m) { s in
                         collector.offer(state: list[s], row: base + s * blockTokens, count: count, first: first)
@@ -616,7 +616,7 @@ func quickEval(modelPath: String, out: URL, round: Int) throws {
     projected.deallocate(); turnedTable.deallocate(); stored.deallocate(); centredBlock.deallocate()
 
     try report(rows: rows, truth: truth, low: (0..<n).map { low.best($0)[0] },
-               coarse: coarse, variants: order.map { variants[$0]! }, plan: plan, tokens: v, out: out)
+               coarse: coarse, variants: try order.map { try require(variants[$0], "no variant \($0)") }, plan: plan, tokens: v, out: out)
     note("done after \(seconds(start))")
 }
 
@@ -674,7 +674,10 @@ private func report(rows: [QuickRow], truth: [[Int]], low: [Int], coarse: [Coars
         let chosen = (0..<n).map { picks(truth[$0], lists[$0], plan.counts) }
         for k in plan.counts {
             results.append(Result(name: name + " + exact", rank: 0, candidates: k, bytes: table + k * rowBytes, memory: table,
-                                  groups: groups { chosen[$0][k]! }))
+                                  groups: groups {
+                                      guard let pick = chosen[$0][k] else { preconditionFailure("no pick for \(k) candidates") }
+                                      return pick
+                                  }))
         }
     }
     for variant in variants {
@@ -686,7 +689,10 @@ private func report(rows: [QuickRow], truth: [[Int]], low: [Int], coarse: [Coars
         // The weighted variants need a second projection, for the query.
         for k in plan.counts {
             results.append(Result(name: variant.name, rank: r, candidates: k, bytes: table + projection + k * rowBytes,
-                                  memory: table + projection, groups: groups { chosen[$0][k]! }))
+                                  memory: table + projection, groups: groups {
+                                      guard let pick = chosen[$0][k] else { preconditionFailure("no pick for \(k) candidates") }
+                                      return pick
+                                  }))
         }
     }
     let encoder = JSONEncoder()

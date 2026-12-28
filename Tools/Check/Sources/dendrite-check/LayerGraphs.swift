@@ -285,7 +285,7 @@ private func attentionBody(_ g: Graph, _ w: Weights, _ i: Int, _ normedRows: Ten
     var sections = rope.sections
     func rotated(_ x: Tensor) -> Tensor {
         sections.withUnsafeMutableBufferPointer {
-            ggml_rope_multi(c, x, step.positions, nil, Int32(rope.dimensions), $0.baseAddress!, GGML_ROPE_TYPE_IMROPE,
+            ggml_rope_multi(c, x, step.positions, nil, Int32(rope.dimensions), $0.base, GGML_ROPE_TYPE_IMROPE,
                             Int32(rope.trainedContext), rope.base, 1, 0, 1, 32, 1)
         }
     }

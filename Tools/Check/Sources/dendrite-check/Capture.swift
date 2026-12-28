@@ -217,8 +217,8 @@ final class Recorder {
             try FileManager.default.removeItem(at: directory.appendingPathComponent("hist.f32"))
             index.tensors["hist"] = nil
         }
-        for (from, to) in [("0.pend_gb", ["0.pend_decay", "0.pend_beta"])] where index.tensors[from] != nil {
-            let n = index.tensors[from]!.shape[1]
+        for (from, to) in [("0.pend_gb", ["0.pend_decay", "0.pend_beta"])] {
+            guard let n = index.tensors[from]?.shape[1] else { continue }
             let values = try CapturedCase.raw(directory, index).values(from)
             let heads = shape.valueHeads
             try write(to[0], [n, heads], Array(values[0..<n * heads]))
@@ -255,6 +255,10 @@ func capture(modelPath: String, out: URL) throws {
     var states: [Int: [Float]] = [:]
     let zeros = [Float](repeating: 0, count: model.width)
 
+    func state(before position: Int) throws -> [Float] {
+        position == 0 ? zeros : try require(states[position - 1], "no hidden state of position \(position - 1)")
+    }
+
     func step(_ range: Range<Int>) throws {
         try model.decode(Array(tokens[range]), at: range.lowerBound, allLogits: true)
         guard guessing != nil else { return }
@@ -262,7 +266,7 @@ func capture(modelPath: String, out: URL) throws {
     }
     func follow(_ range: Range<Int>) throws {
         guard guessing != nil else { return }
-        try model.draft(Array(tokens[range]), states: range.map { $0 == 0 ? zeros : states[$0 - 1]! }, at: range.lowerBound)
+        try model.draft(Array(tokens[range]), states: try range.map(state(before:)), at: range.lowerBound)
     }
 
     let cases: [(name: String, before: [Range<Int>], step: Range<Int>)] = [
@@ -298,7 +302,7 @@ func capture(modelPath: String, out: URL) throws {
             drafter.begin(directory, target.index)
             try follow(item.step)
             drafter.active = false
-            let h = item.step.map { $0 == 0 ? zeros : states[$0 - 1]! }.flatMap { $0 }
+            let h = try item.step.map(state(before:)).flatMap { $0 }
             try drafter.write("\(guessing).h", [rows, model.width], h)
             try writeScores(model, try model.drafter(), "\(guessing)", rows: rows, logitRows: logitRows, into: drafter)
             try drafter.trace.joined(separator: "\n").write(to: out.appendingPathComponent("\(item.name)-mtp.graph.txt"), atomically: true, encoding: .utf8)

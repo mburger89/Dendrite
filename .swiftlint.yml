@@ -1,0 +1,70 @@
+# SwiftLint configuration for Dendrite.
+# Philosophy: surface real bug classes early, stay silent on the house style.
+# There is no baseline: the tree is clean and `swiftlint lint --strict` must stay at zero.
+# Run it from the root without --config: with --config, the Tests/.swiftlint.yml files that relax
+# force_unwrapping for tests are not read.
+
+included:
+  - Sources
+  - Tests
+  - Tools/Check
+
+excluded:
+  - .build
+  - "**/.build"
+
+# Opt-in rules that flag a real bug class.
+opt_in_rules:
+  - force_unwrapping
+  - identical_operands
+  - unowned_variable_capture
+  - overridden_super_call
+  - prohibited_super_call
+  - weak_delegate
+  - discarded_notification_center_observer
+  - contains_over_first_not_nil
+  - first_where
+  - empty_count
+  - yoda_condition
+  - implicitly_unwrapped_optional
+  - unhandled_throwing_task
+  - class_delegate_protocol
+  - lower_acl_than_parent
+  - contains_over_filter_is_empty
+
+# Disabled because they clash with the house style, not because they are wrong in general.
+disabled_rules:
+  - line_length                              # house lines run long
+  - file_length                              # one type or one long test suite per file
+  - type_body_length                         # large types are deliberate
+  - function_body_length                     # model layers and measurement runs read best in one piece
+  - cyclomatic_complexity                    # switches over formats and commands
+  - function_parameter_count                 # kernels and measurements take many sizes
+  - large_tuple                              # tuples for results and test fixtures
+  - nesting                                  # small helper types live inside their user
+  - identifier_name                          # short maths names (w, n, x, k)
+  - type_name                                # short and underscored type names
+  - trailing_comma                           # formatting preference, mixed in the tree
+  - multiple_closures_with_trailing_closure  # formatting preference
+  - optional_data_string_conversion          # String(decoding:as:) is deliberate for lossy UTF-8
+  - statement_position                       # pure formatting
+  - comma                                    # pure formatting
+  - colon                                    # pure formatting
+  - vertical_parameter_alignment             # pure formatting
+  - switch_case_alignment                    # pure formatting
+  - vertical_whitespace                      # pure formatting
+  - trailing_newline                         # pure formatting
+  - trailing_whitespace                      # pure formatting
+  - leading_whitespace                       # pure formatting
+  - opening_brace                            # pure formatting
+  - control_statement                        # pure formatting
+  - empty_parentheses_with_trailing_closure  # pure formatting
+  - redundant_void_return                    # pure formatting
+  - syntactic_sugar                          # pure formatting
+  - implicit_optional_initialization         # `= nil` may be written out
+  - unneeded_synthesized_initializer         # explicit inits are kept for public API clarity
+  - inclusive_language                       # names that mirror other libraries' terms
+  - void_function_in_ternary                 # style
+  - for_where                                # style
+  - todo                                     # open work is tracked in the plans
+  - redundant_discardable_let                # style

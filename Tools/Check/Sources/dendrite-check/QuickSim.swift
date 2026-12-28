@@ -15,16 +15,16 @@ func quickSim(modelPath: String, out: URL) throws {
     var mean = [Float](repeating: 0, count: width)
     for first in stride(from: 0, to: table.tokens, by: blockTokens) {
         let count = min(blockTokens, table.tokens - first)
-        block.withUnsafeMutableBufferPointer { table.read(first, count, into: $0.baseAddress!) }
+        block.withUnsafeMutableBufferPointer { table.read(first, count, into: $0.base) }
         for c in 0..<width {
             var total: Float = 0
-            block.withUnsafeBufferPointer { vDSP_sve($0.baseAddress! + c, width, &total, vDSP_Length(count)) }
+            block.withUnsafeBufferPointer { vDSP_sve($0.base + c, width, &total, vDSP_Length(count)) }
             mean[c] += total / Float(table.tokens)
         }
     }
     var queries = states
     queries.withUnsafeMutableBufferPointer { all in
-        nonisolated(unsafe) let base = all.baseAddress!
+        nonisolated(unsafe) let base = all.base
         DispatchQueue.concurrentPerform(iterations: n) { s in
             turn(base + s * width)
             // As the kernel has it: in runs of 256, the largest value is code 7, and nothing is rounded but the codes.
@@ -40,12 +40,12 @@ func quickSim(modelPath: String, out: URL) throws {
     var scores = [Float](repeating: 0, count: n * blockTokens)
     for first in stride(from: 0, to: table.tokens, by: blockTokens) {
         let count = min(blockTokens, table.tokens - first)
-        block.withUnsafeMutableBufferPointer { table.read(first, count, into: $0.baseAddress!) }
+        block.withUnsafeMutableBufferPointer { table.read(first, count, into: $0.base) }
         func score(_ q: [Float], _ rows: [Float], _ collector: Collector) {
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, __LAPACK_int(n), __LAPACK_int(count), __LAPACK_int(width), 1,
                         q, __LAPACK_int(width), rows, __LAPACK_int(width), 0, &scores, __LAPACK_int(blockTokens))
             scores.withUnsafeBufferPointer { s in
-                nonisolated(unsafe) let base = s.baseAddress!
+                nonisolated(unsafe) let base = s.base
                 DispatchQueue.concurrentPerform(iterations: n) { i in
                     collector.offer(state: i, row: base + i * blockTokens, count: count, first: first)
                 }
@@ -60,7 +60,7 @@ func quickSim(modelPath: String, out: URL) throws {
                     var row = [Float](repeating: 0, count: width)
                     for c in 0..<width { row[c] = from[r * width + c] - mean[c] }
                     row.withUnsafeMutableBufferPointer { row in
-                        turn(row.baseAddress!)
+                        turn(row.base)
                         quantized(UnsafeBufferPointer(row), block: 256, bits: 1,
                                   into: UnsafeMutableBufferPointer(rebasing: to[(r * width)..<((r + 1) * width)]))
                     }

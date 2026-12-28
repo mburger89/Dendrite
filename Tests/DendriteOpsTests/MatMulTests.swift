@@ -138,6 +138,17 @@ func theWholeOutputTableMultipliesMapped() throws {
     }
 }
 
+/// The Q5_K and Q6_K splits that were measured faster: the answers have to be right with them.
+@Test(arguments: [(TensorType.q5_K, 2560, 8), (.q5_K, 4096, 6), (.q6_K, 9216, 8), (.q6_K, 17408, 8)])
+func theMeasuredRowSplitsOfQ5AndQ6MatchTheReference(type: TensorType, inputs: Int, simdgroups: Int) throws {
+    #expect(MatMulRow.simdgroups(type, inputs: inputs) == simdgroups)
+    var random = Random(37)
+    let outputs = 33
+    let file = try matrixFile(type, inputs: inputs, outputs: outputs,
+                              bytes: randomBytes(type, elements: inputs * outputs, using: &random))
+    try check(file, "w", rows: [1, 2], label: "\(type), \(inputs) wide")
+}
+
 /// Buffers need only start on 4 bytes, so offsets that are 4 modulo 16 have to work too.
 @Test(arguments: [TensorType.iq4_XS, .q5_K, .q6_K, .q4_K, .q8_0, .bf16, .f32])
 func offsetsOfFourBytesModuloSixteen(type: TensorType) throws {
@@ -306,7 +317,7 @@ private final class OrderRecorder: NSObject {
     /// The same object seen as an encoder: Metal's protocol is an Objective-C one, so messages find the methods here.
     var encoder: any MTLComputeCommandEncoder { unsafeBitCast(self, to: (any MTLComputeCommandEncoder).self) }
 
-    override func forwardingTarget(for selector: Selector!) -> Any? { real }
+    override func forwardingTarget(for selector: Selector?) -> Any? { real }
 
     @objc(dispatchThreadgroups:threadsPerThreadgroup:) func dispatchThreadgroups(_ groups: MTLSize, size: MTLSize) {
         events += "d"

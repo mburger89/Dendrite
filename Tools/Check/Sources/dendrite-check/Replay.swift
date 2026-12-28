@@ -15,10 +15,10 @@ struct Replay {
 
     private func finish(_ g: Graph, _ steps: [String: Tensor], _ prefix: String, _ saved: CapturedCase,
                         _ wanted: [String]) throws -> [String: [Float]] {
-        for name in wanted { g.keep(steps[name]!) }
+        for name in wanted { g.keep(try require(steps[name], "no step \(name)")) }
         try g.allocate()
         try g.compute(metal)
-        return try Dictionary(uniqueKeysWithValues: wanted.map { ("\(prefix).\($0)", try floats(steps[$0]!)) })
+        return try Dictionary(uniqueKeysWithValues: wanted.map { ("\(prefix).\($0)", try floats(try require(steps[$0], "no step \($0)"))) })
     }
 
     private func layerInput(_ g: Graph, _ saved: CapturedCase, _ name: String) throws -> Tensor {

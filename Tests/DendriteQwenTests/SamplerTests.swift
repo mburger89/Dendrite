@@ -96,14 +96,14 @@ struct SamplerTests {
         #expect(Set(drawn) == [1, 4])
     }
 
-    @Test func scoresThatAreNoNumberAreAnError() {
+    @Test func scoresThatAreNoNumberAreAnError() throws {
         for bad in [Float.nan, .infinity] {
             for chosen in [settings(temperature: 0), settings(), settings(topK: 2)] {
                 #expect(throws: SamplerError.self) { try picks([1, 2, 0, bad], chosen, count: 1) }
             }
         }
         #expect(throws: SamplerError.self) { try picks([-.infinity, -.infinity], settings(), count: 1) }
-        #expect(try! picks([-.infinity, 2, -.infinity], settings(topP: 0.9), count: 4) == [1, 1, 1, 1])
+        #expect(try picks([-.infinity, 2, -.infinity], settings(topP: 0.9), count: 4) == [1, 1, 1, 1])
     }
 
     @Test func refusesSettingsThatMakeNoSense() {

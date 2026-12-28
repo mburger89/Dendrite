@@ -156,8 +156,7 @@ private func line(_ start: String, _ text: String) throws -> String {
     }
 
     @Test func thePauseShowsWhatIdleCostsEachEngine() throws {
-        let lines = [("ours", 1, 0.1), ("llama", 2, 1.0), ("llama", 3, 1.0), ("ours", 4, 0.1)].flatMap {
-            engine, turn, extra in
+        let lines = [("ours", 1, 0.1), ("llama", 2, 1.0), ("llama", 3, 1.0), ("ours", 4, 0.1)].flatMap { engine, turn, extra in
             let base = engine == "ours" ? 100.0 : 104.0
             return [pause(engine, turn, "straight", wall: base, extra: extra),
                     pause(engine, turn, "after idle", wall: engine == "ours" ? 340 : 105, extra: extra)]

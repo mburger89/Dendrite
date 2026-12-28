@@ -91,8 +91,11 @@ _ = try writer.write(prompt: prompt, settings: SamplerSettings(), limit: 500) { 
 
 ## Tests
 
+    swiftlint lint --strict
     swift build --build-tests
     scripts/gpu.sh --small swift test --skip-build
+
+Lint and tests both pass before every merge; SwiftLint comes from `brew install swiftlint`.
 
 The tests use small made-up models. The checks against the real model are commands of `dendrite-proof`, and need
 `DENDRITE_MODEL`.

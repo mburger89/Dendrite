@@ -5,10 +5,11 @@
 // simdgroups makes one output: its thread T takes units T, T + threads, ... of that row. Each unit is one 16-byte load
 // of nibbles (IQ4_XS), two (Q5_K) or three 8-byte loads (Q6_K).
 //
-// Measured on an M6 (one token through the whole model): reading alone in this pattern is no faster than the whole
-// kernel, so the arithmetic is free and the reads are the limit. Three simdgroups to a row read about 3 % faster than
-// one; five or more, several rows per threadgroup, several outputs per simdgroup, tables of two weights at a time and
-// half precision were all slower, or less exact (docs/proof-results.md).
+// Measured on an M6 (one IQ4_XS token through the whole model): reading alone in this pattern is no faster than the whole
+// kernel, so the arithmetic is free and the reads are the limit. Three simdgroups to a row read IQ4_XS about 3 % faster
+// than one; five or more, several rows per threadgroup, several outputs per simdgroup, tables of two weights at a time
+// and half precision were all slower, or less exact (docs/proof-results.md). Q5_K and Q6_K gain from more at some widths
+// (MatMulRow.swift).
 constant int row_type [[function_constant(0)]];   // the TensorType of the weights
 constant int row_turns [[function_constant(1)]];  // units per thread, rounded up
 constant int row_even [[function_constant(2)]];   // 1 when every thread has exactly that many

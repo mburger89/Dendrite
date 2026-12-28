@@ -117,12 +117,14 @@ func aRepeatedBF16ProductIsTheSameEveryTime(rows: Int) throws {
     #expect(different == 0, "\(different) of 99 repeats differ from the first")
 }
 
-/// The older formats and the width of the 27B model keep the split that was measured for them.
-@Test func theRowSplitOfTheOlderFormatsAndOf5120StaysThree() {
-    for type in [TensorType.iq4_XS, .q5_K, .q6_K, .f32] {
-        for inputs in [2560, 4096, 5120, 17408] { #expect(MatMulRow.simdgroups(type, inputs: inputs) == 3) }
+/// IQ4_XS, F32 and the width of the 27B model keep the split that was measured for them, and so does Q6_K at 2560,
+/// where another one gained too little.
+@Test func theRowSplitOfIQ4F32AndOf5120StaysThree() {
+    for type in [TensorType.iq4_XS, .f32] {
+        for inputs in [2560, 4096, 5120, 9216, 17408] { #expect(MatMulRow.simdgroups(type, inputs: inputs) == 3) }
     }
-    for type in [TensorType.q4_K, .q8_0, .bf16] { #expect(MatMulRow.simdgroups(type, inputs: 5120) == 3) }
+    for type in [TensorType.q4_K, .q5_K, .q6_K, .q8_0, .bf16] { #expect(MatMulRow.simdgroups(type, inputs: 5120) == 3) }
+    #expect(MatMulRow.simdgroups(.q6_K, inputs: 2560) == 3)
 }
 
 /// After `prepare`, no step of up to that many rows makes a pipeline or a buffer.

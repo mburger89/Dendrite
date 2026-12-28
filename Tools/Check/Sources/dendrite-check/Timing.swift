@@ -56,16 +56,21 @@ func summary(_ times: [Double]) -> (median: Double, min: Double, max: Double) {
 /// One set of runs, timed again while (max − min) / median is over 5 %, at most three times; `noisy` when the tightest
 /// set still is.
 func steady(_ measure: () throws -> [Double]) rethrows -> (times: [Double], spread: Double, attempts: Int, noisy: Bool) {
-    var best: (times: [Double], spread: Double)?
-    var attempts = 0
-    repeat {
-        attempts += 1
-        let times = try measure()
+    func spread(_ times: [Double]) -> Double {
         let s = summary(times)
-        let spread = (s.max - s.min) / s.median
-        if spread < best?.spread ?? .infinity { best = (times, spread) }
-    } while best!.spread > 0.05 && attempts < 3
-    return (best!.times, best!.spread, attempts, best!.spread > 0.05)
+        return (s.max - s.min) / s.median
+    }
+    var times = try measure()
+    var tightest = spread(times)
+    precondition(tightest < .infinity, "the first set of runs has no spread: its median time is zero")
+    var attempts = 1
+    while tightest > 0.05 && attempts < 3 {
+        attempts += 1
+        let again = try measure()
+        let s = spread(again)
+        if s < tightest { (times, tightest) = (again, s) }
+    }
+    return (times, tightest, attempts, tightest > 0.05)
 }
 
 /// The repeats to probe next, or nil when a run is long enough. A run should last 0.105 s; a step grows at most eightfold,
@@ -214,7 +219,7 @@ final class Piece {
         let g = try Graph(metal, maxNodes: repeats * nodes + 256)
         var previous: Tensor?
         for i in 0..<repeats { previous = try add(g, i, previous) }
-        g.keep(previous!)
+        g.keep(try require(previous, "no repeats, so no result to keep"))
         try g.allocate()
         return g
     }
