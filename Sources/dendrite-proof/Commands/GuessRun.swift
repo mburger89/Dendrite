@@ -26,6 +26,9 @@ enum GuessRun: ProofCommand {
         guard let path = try option("model", in: arguments) ?? ProcessInfo.processInfo.environment["DENDRITE_MODEL"] else {
             throw ProofFailure("no model: give --model or set DENDRITE_MODEL")
         }
+        // Before anything of the reference folder, whose texts, taken from beside it, were made for these files alone.
+        let file = try GGUFFile(url: URL(filePath: path))
+        try requireQwen35(file, for: name)
         // The reference is llama.cpp's guesses, which come from the whole table, so that is the default here.
         let head = try Write.head(option("head", in: arguments) == nil ? ["--head", "full"] : arguments)
         let directory = URL(filePath: try option("dir", in: arguments) ?? "Tests/Fixtures/reference")
@@ -46,7 +49,6 @@ enum GuessRun: ProofCommand {
             }
             return (name: text.name, ids: ids, positions: text.positions)
         }
-        let file = try GGUFFile(url: URL(filePath: path))
         // `GuessFiles` has seen to it that the two files, where both judge, name the same model.
         try requireRecordedModel(reference.model, in: files.decidingName, bytes: file.mappingLength)
         let model = try QwenModel(gpu: GPU(), file: file, contextTokens: contextTokens, guessing: head)

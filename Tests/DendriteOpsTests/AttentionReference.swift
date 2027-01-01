@@ -25,15 +25,16 @@ enum Reference {
     }
 
     /// Causal attention of one query head over the first `visible` stored keys, before the gate.
-    /// `keys` and `values` are [kvHead][capacity][256].
+    /// `keys` and `values` are [kvHead][capacity][the query's length].
     static func attention(query: [Float], keys: [Float], values: [Float], capacity: Int, kvHead: Int,
                           visible: Int) -> [Float] {
+        let width = query.count, scoreScale = Float(width).squareRoot()
         var scores = [Float](repeating: 0, count: visible)
         keys.withUnsafeBufferPointer { keys in
             for k in 0..<visible {
                 let start = keys.baseAddress! + (kvHead * capacity + k) * width
                 vDSP_dotpr(query, 1, start, 1, &scores[k], vDSP_Length(width))
-                scores[k] /= 16
+                scores[k] /= scoreScale
             }
         }
         let largest = vDSP.maximum(scores)

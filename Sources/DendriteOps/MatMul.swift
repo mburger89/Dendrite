@@ -46,31 +46,41 @@ public enum MatMulError: Error, Equatable, CustomStringConvertible {
 protocol MatMulKernel: AnyObject {
     init(gpu: GPU) throws
     /// Makes every pipeline and buffer that products with this matrix of up to `maxRows` rows need.
-    func prepare(_ w: WeightMatrix, maxRows: Int) throws
+    func prepare(_ w: WeightMatrix, maxRows: Int, largeInputs: Bool) throws
+    /// What the buffers of a kernel that has prepared matrices of up to `inputs` take.
+    static func scratchBytes(inputs: Int, maxRows: Int, largeInputs: Bool) -> Int
+    /// The bytes of the buffers made for it that the model holds: those of `ownBuffers`, and any made through `GPU`.
+    var scratchHeldBytes: Int { get }
     /// How many pipelines and buffers this kernel has made so far.
     var made: Int { get }
     /// The buffers it holds that were not made through `GPU`.
     var ownBuffers: [any MTLBuffer] { get }
     func encode(_ e: any MTLComputeCommandEncoder, _ w: WeightMatrix, input: any MTLBuffer, inputOffset: Int,
-                output: any MTLBuffer, outputOffset: Int, rows: Int) throws
+                output: any MTLBuffer, outputOffset: Int, rows: Int, largeInputs: Bool) throws
 }
 
 extension MatMulKernel {
     var ownBuffers: [any MTLBuffer] { [] }
+    var scratchHeldBytes: Int { ownBuffers.reduce(0) { $0 + $1.length } }
+    static func scratchBytes(inputs: Int, maxRows: Int, largeInputs: Bool) -> Int { 0 }
 }
 
 /// Weights times activations. This type only chooses the path.
 ///
-/// The accelerator paths take the activations as halves, which end at 65504: a larger one becomes infinity there. They
-/// do not check or clamp. The largest the 27B IQ4_XS has shown is 476, and the four new files showed no more in the
-/// layers looked at; `row` computes in float.
+/// The accelerator paths take the activations as halves, which end at 65504: a larger one becomes infinity there. Unless
+/// the caller asks for `largeInputs` they do not check or clamp. With it they scale each row whose largest absolute value
+/// is over 32768 by a power of two, down to 32768 or below, and its results back; a row holding infinity or NaN still
+/// gives results that are not finite. `row` computes in float and needs no asking. Some models' `ffn_down` needs it:
+/// its input, a product of two activations, has no bound.
 ///
 /// The same end would hold for weights. Packed weights are unpacked to halves: theirs are far below it. BF16 weights,
 /// which have a float's range, are not unpacked: the matrix unit takes them beside half activations as they are in the
 /// file, so a value beyond a half's range is exact and none has to be looked for or refused.
 public final class MatMul {
     /// Where this target's kernel files are.
-    static var kernels: Bundle { .module }
+    static var kernels: Bundle {
+        get throws(GPUError) { try OpsKernels.bundle() }
+    }
 
     private let gpu: GPU
     private let readLayout: MatMulAcceleratorFew.LayoutReader?
@@ -80,6 +90,23 @@ public final class MatMul {
     public init(gpu: GPU) throws {
         self.gpu = gpu
         readLayout = nil
+    }
+
+    /// With the `row` path sharing every row among `rowSimdgroups` (1 to 8), to time a split that the table of
+    /// `MatMulRow` does not have; nil for the table's.
+    package convenience init(gpu: GPU, rowSimdgroups: Int?) throws {
+        try self.init(gpu: gpu)
+        guard let rowSimdgroups else { return }
+        guard (1...8).contains(rowSimdgroups) else {
+            throw MatMulError.badArguments("\(rowSimdgroups) simdgroups a row: the kernel adds up at most 8 parts")
+        }
+        (try kernel(.row) as? MatMulRow)?.tried = rowSimdgroups
+    }
+
+    /// The split the `row` path really uses for `w`, which is not the one asked for where a pipeline cannot hold it.
+    package func rowSplit(_ w: WeightMatrix) throws -> Int {
+        guard let row = try kernel(.row) as? MatMulRow else { throw MatMulError.badArguments("no row kernel") }
+        return try row.used(w)
     }
 
     /// With `readLayout` in place of asking the GPU how it lays out a tensor, for the tests.
@@ -93,6 +120,22 @@ public final class MatMul {
 
     /// The buffers of the kernels that were not made through `GPU`, for a residency set.
     public var ownBuffers: [any MTLBuffer] { kernelsMade.values.flatMap(\.ownBuffers) }
+
+    /// What the residency set holds of the kernels' buffers, for the test of `scratchBytes`.
+    package var scratchHeldBytes: Int { kernelsMade.values.reduce(0) { $0 + $1.scratchHeldBytes } }
+
+    /// What `prepare` makes on a chip with accelerators that fits both of their kernels, for matrices of up to `inputs`
+    /// prepared for up to `maxRows`.
+    package static func scratchBytes(inputs: Int, maxRows: Int, largeInputs: Bool = false) -> Int {
+        paths(maxRows: maxRows) { choose(rows: $0, hasAccelerators: true) }.reduce(0) {
+            $0 + $1.kernelType.scratchBytes(inputs: inputs, maxRows: maxRows, largeInputs: largeInputs)
+        }
+    }
+
+    /// The paths that products of 1 to `maxRows` rows take. They change at fixed row counts, all of them below 32.
+    private static func paths(maxRows: Int, _ path: (Int) -> MatMulPath) -> Set<MatMulPath> {
+        Set((1...min(maxRows, 32)).map(path))
+    }
 
     /// The path that `nil` stands for.
     public func fastestPath(rows: Int) -> MatMulPath {
@@ -121,14 +164,14 @@ public final class MatMul {
     }
 
     /// Makes every pipeline and buffer that products of these matrices with 1 to `maxRows` rows need, on the paths that
-    /// `nil` stands for, so that encoding such a product afterwards makes nothing.
-    public func prepare(_ matrices: [WeightMatrix], maxRows: Int) throws {
+    /// `nil` stands for, so that encoding such a product afterwards makes nothing. With `largeInputs`, products that
+    /// ask for it too.
+    public func prepare(_ matrices: [WeightMatrix], maxRows: Int, largeInputs: Bool = false) throws {
         guard maxRows > 0, maxRows <= Int32.max else { throw MatMulError.badArguments("\(maxRows) rows") }
-        // The paths change at fixed row counts, all of them below this.
-        let paths = Set((1...min(maxRows, 32)).map { fastestPath(rows: $0) })
+        let paths = Self.paths(maxRows: maxRows) { fastestPath(rows: $0) }
         for path in paths {
             let kernel = try kernel(path)
-            for w in matrices { try kernel.prepare(w, maxRows: maxRows) }
+            for w in matrices { try kernel.prepare(w, maxRows: maxRows, largeInputs: largeInputs) }
         }
     }
 
@@ -143,8 +186,9 @@ public final class MatMul {
         return kernel
     }
 
+    /// With `largeInputs`, rows may hold activations beyond a half's range; see above.
     public func encode(_ e: any MTLComputeCommandEncoder, _ w: WeightMatrix, input: any MTLBuffer, inputOffset: Int,
-                       output: any MTLBuffer, outputOffset: Int, rows: Int, path: MatMulPath?) throws {
+                       output: any MTLBuffer, outputOffset: Int, rows: Int, path: MatMulPath?, largeInputs: Bool = false) throws {
         let path = path ?? fastestPath(rows: rows)
         if path.needsAccelerators && !gpu.hasAccelerators { throw MatMulError.needsNewerChip }
         guard rows > 0, rows <= Int32.max else { throw MatMulError.badArguments("\(rows) rows") }
@@ -160,6 +204,7 @@ public final class MatMul {
         if input === output && inputOffset < outputOffset + outputBytes && outputOffset < inputOffset + inputBytes {
             throw MatMulError.badArguments("input and output overlap")
         }
-        try kernel(path).encode(e, w, input: input, inputOffset: inputOffset, output: output, outputOffset: outputOffset, rows: rows)
+        try kernel(path).encode(e, w, input: input, inputOffset: inputOffset, output: output, outputOffset: outputOffset,
+                                rows: rows, largeInputs: largeInputs)
     }
 }

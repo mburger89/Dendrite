@@ -32,6 +32,31 @@ takes one row, so `pend_*` of `r5` are `c5`'s rows of `k`, `v`, `decay` and `bet
 the other capture: `state_out` is committed after the last row in `c512` and `c1`, before the first row in `c5`, and after
 `c5`'s rows in `r5`, whose `state_recurrent` is the state from before `c5`.
 
+## The files of the plain layer
+
+Devstral Small 2 24B, Llama 3.1 8B, Qwen3 8B and Qwen2.5 Coder 7B have one kind of layer and are captured with `--rows 1`
+only, always `"atOnce": 1`, the same cases for layers 0, 1 and the last one, and the output. The 522 tokens begin with the
+start token where the vocabulary adds one. No graph lists are written.
+
+| name | shape | meaning |
+| --- | --- | --- |
+| `input` | [R, W] | the token embedding (layer 0), else the output of the layer before |
+| `attn_norm` | [R, W] | RMS norm of `input` (the file's eps) times `attn_norm.weight` |
+| `q_norm`, `k_norm` | [R, H, 128], [R, K, 128] | queries and keys before rotary: after the bias (Coder) or the head norm (Qwen3), if any |
+| `q`, `k` | [R, H, 128], [R, K, 128] | after rotary |
+| `q_attn` | [R, H, 128] | the queries as attention takes them: `q` times any query scale |
+| `v` | [R, K, 128] | with its bias, if any |
+| `attn_pregate`, `attn_out` | [R, H·128], [R, W] | attention's output, and the output matrix times it |
+| `attn_residual`, `post_norm` | [R, W] | `attn_out + input`, and its norm |
+| `ffn_gate`, `ffn_up`, `ffn_swiglu`, `ffn_out`, `output` | as below | |
+| `state_k`, `state_v` | [D, K, 128] | the stored keys and values of the steps before, as below; absent when D = 0 |
+
+`output.input`, `output.norm`, `output.logits` and `output.top` are as under "Output table".
+
+`capture --long <fixture folder> [--from 8000] [--to 8300]` saves one case, `c<from>`, of layer 0's `q_norm`, `k_norm`, `q`,
+`k`, `q_attn` and `v` at those positions of the folder's long text. They depend on the token and its position only, so the
+tokens before are read in decodes of 512 and these one at a time. The case has no state and no logits.
+
 ## Sizes
 
 The names below stand for what differs between the files (`Shape.swift` reads them from the header):

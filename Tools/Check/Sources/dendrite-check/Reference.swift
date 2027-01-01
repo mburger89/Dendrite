@@ -1,3 +1,4 @@
+import DendriteSpeed
 import Foundation
 import llama
 
@@ -106,7 +107,9 @@ let textTokens = 500
 let textNames = ["code", "english", "german", "data"]
 /// A text that is longer than the others and lies in a folder of its own, read when `--texts` names it.
 let longName = "long"
-private let greedyLength = 300
+let greedyLength = 300
+/// Room for the long text of about 9,000 tokens, past the positions where Devstral changes its queries.
+let longContextTokens = 9216
 
 /// Which model file was read, without saying where it is.
 struct ModelInfo: Codable, Equatable {
@@ -123,15 +126,18 @@ struct How: Codable, Equatable {
     var tokensPerDecode: Int
     var cacheType = "f16"
     var rollbackSnapshots = Int(FullModel.rollbackSnapshots)
-    var contextLength = Int(FullModel.contextLength)
+    var contextLength: Int
     /// What llama.cpp said about flash attention, which was left to it ("auto").
     var flashAttention: [String]
     var model: ModelInfo?
+    /// How many runs a reading of a long text took, each going on from the state the last one saved; else absent.
+    var pieces: Int?
 
     /// Everything but how many tokens went into a decode, which is what two readings are meant to differ in.
     func sameSetup(as other: How) -> Bool {
         var this = self
         this.tokensPerDecode = other.tokensPerDecode
+        this.pieces = other.pieces
         return this == other
     }
 }
@@ -178,6 +184,11 @@ struct GreedyText: Codable {
     var top: [[Float]]
     /// The same positions, with the whole sequence read again in batches of 512.
     var replayedTop: [[Float]]
+    /// Whether llama.cpp read the prompt one token at a time, so that what it wrote is its exact reading; absent in files
+    /// written before this was recorded.
+    var promptOneByOne: Bool?
+    /// The share of `written` that stands in the prompt too (`copy-reference` only).
+    var copied: Float?
 }
 
 struct GreedyFile: Codable {
@@ -188,15 +199,24 @@ struct GreedyFile: Codable {
 struct TokensFile: Codable {
     var texts: [String: [Int32]]
     var prompts: [String: [Int32]]
+    /// The start token every text and prompt begins with; left out where the vocabulary adds none.
+    var start: Int32?
 }
 
-private func write<T: Encodable>(_ value: T, to url: URL) throws {
+/// The replies a file already holds. Only a file that is not there holds none: one that cannot be read must not be
+/// written over.
+func writtenTexts(in url: URL) throws -> [GreedyText] {
+    guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+    return try read(GreedyFile.self, from: url).texts
+}
+
+func write<T: Encodable>(_ value: T, to url: URL) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     try encoder.encode(value).write(to: url)
 }
 
-private func read<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
+func read<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
     try JSONDecoder().decode(type, from: Data(contentsOf: url))
 }
 
@@ -204,16 +224,36 @@ private func read<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
 
 /// The first `count` tokens of `text`, and the text cut to them when it was longer. The cut is read back before anyone
 /// writes it over the text: cutting can change how the last characters are split.
-func cutText(_ name: String, _ text: String, to count: Int, tokenize: (String) throws -> [Int32],
+/// `start` is the vocabulary's start token, which stands in front and is one of the `count`.
+func cutText(_ name: String, _ text: String, to count: Int, start: Int32? = nil, tokenize: (String) throws -> [Int32],
              piece: (Int32) -> [UInt8]) throws -> (text: String?, tokens: [Int32]) {
+    func started(_ tokens: [Int32]) throws -> [Int32] {
+        let all = start.map { [$0] + tokens } ?? tokens
+        try requireStart(all, start, name)
+        return all
+    }
+    let wanted = count - (start == nil ? 0 : 1)
     let tokens = try tokenize(text)
-    guard tokens.count >= count else { throw CheckError("\(name): only \(tokens.count) tokens") }
-    if tokens.count == count { return (nil, tokens) }
-    let bytes = tokens.prefix(count).flatMap(piece)
+    guard tokens.count >= wanted else { throw CheckError("\(name): only \(tokens.count) tokens, not \(wanted)") }
+    if tokens.count == wanted { return (nil, try started(tokens)) }
+    let bytes = tokens.prefix(wanted).flatMap(piece)
     let cut = try require(String(bytes: bytes, encoding: .utf8), "\(name): the cut falls inside a character")
     let again = try tokenize(cut)
-    guard again.count == count else { throw CheckError("\(name): \(again.count) tokens after the cut") }
-    return (cut, again)
+    guard again.count == wanted else { throw CheckError("\(name): \(again.count) tokens after the cut") }
+    return (cut, try started(again))
+}
+
+/// A reference whose vocabulary wants a start token begins with exactly one.
+func requireStart(_ tokens: [Int32], _ start: Int32?, _ name: String) throws {
+    guard let start else { return }
+    guard tokens.first == start, tokens.filter({ $0 == start }).count == 1 else {
+        throw CheckError("\(name): the tokens do not begin with exactly one start token (\(start))")
+    }
+}
+
+/// llama.cpp's rule for whether a vocabulary wants a start token. Dendrite's tokenizer has its own.
+func startToken(_ vocabulary: OpaquePointer?) -> Int32? {
+    llama_vocab_get_add_bos(vocabulary) ? llama_vocab_bos(vocabulary) : nil
 }
 
 /// Cuts each text to its first 500 tokens, so that the file holds exactly what was read, and writes the ids of the texts and
@@ -238,10 +278,11 @@ func referenceTokens(modelPath: String, directory: URL, long: Int? = nil) throws
         guard count > 0 else { throw CheckError("could not tokenize") }
         return Array(tokens[0..<Int(count)])
     }
+    let start = startToken(vocabulary)
     var texts: [String: [Int32]] = [:]
     for name in long == nil ? textNames : [longName] {
         let url = directory.appendingPathComponent("\(name).txt")
-        let result = try cutText(name, String(contentsOf: url, encoding: .utf8), to: long ?? textTokens,
+        let result = try cutText(name, String(contentsOf: url, encoding: .utf8), to: long ?? textTokens, start: start,
                                  tokenize: { try tokenize($0, special: false) }) { token in
             var piece = [CChar](repeating: 0, count: 256)
             let count = llama_token_to_piece(vocabulary, token, &piece, Int32(piece.count), 0, true)
@@ -251,12 +292,15 @@ func referenceTokens(modelPath: String, directory: URL, long: Int? = nil) throws
         texts[name] = result.tokens
     }
     var prompts: [String: [Int32]] = [:]
-    let asked = long == nil ? try read([GreedyPrompt].self, from: fixtureInput("prompts.json", in: directory)) : []
+    let asked = long == nil
+        ? try read([GreedyPrompt].self, from: fixtureInput("prompts.json", in: directory, for: shape)) : []
     for prompt in asked {
-        let chat = Prompt(kind: prompt.name, system: nil, user: prompt.user).chat
-        prompts[prompt.name] = try tokenize(chat, special: true)
+        let chat = ReplyPrompt(kind: prompt.name, system: nil, user: prompt.user).chat(for: shape.architecture.chatFormat)
+        let ids = (start.map { [$0] } ?? []) + (try tokenize(chat, special: true))
+        try requireStart(ids, start, prompt.name)
+        prompts[prompt.name] = ids
     }
-    try write(TokensFile(texts: texts, prompts: prompts), to: directory.appendingPathComponent("tokens.json"))
+    try write(TokensFile(texts: texts, prompts: prompts, start: start), to: directory.appendingPathComponent("tokens.json"))
     print("texts \(texts.mapValues(\.count)), prompts \(prompts.mapValues(\.count))")
 }
 
@@ -316,9 +360,9 @@ func requireRightModel(writingIn folder: URL, _ model: ModelInfo, shortName: Str
     }
 }
 
-private func how(_ model: FullModel, _ info: ModelInfo, perDecode: Int) -> How {
+func how(_ model: FullModel, _ info: ModelInfo, perDecode: Int) -> How {
     How(batch: Int(llama_n_batch(model.target)), microBatch: Int(llama_n_ubatch(model.target)), tokensPerDecode: perDecode,
-        flashAttention: flashAttentionLog, model: info)
+        contextLength: model.contextTokens, flashAttention: flashAttentionLog, model: info)
 }
 
 /// The rows of a reading file, filled position by position.
@@ -363,28 +407,46 @@ func parseTexts(_ list: String?) throws -> [String] {
 }
 
 /// Reads `texts` as each part says (that many tokens at a time), or writes the greedy texts.
-func reference(modelPath: String, directory: URL, parts: [String], texts list: String? = nil) throws {
+func reference(modelPath: String, directory: URL, parts: [String], texts list: String? = nil, context: Int? = nil,
+               greedyNames: [String]? = nil) throws {
     // Before the model, which takes long to load.
     let parts = try parseParts(parts)
     let names = try parseTexts(list)
-    let tokens = try read(TokensFile.self, from: fixtureInput("tokens.json", in: directory))
-    let prompts = parts.contains(.greedy)
-        ? try read([GreedyPrompt].self, from: fixtureInput("prompts.json", in: directory)) : []
     let shape = try ModelShape(path: modelPath)
+    let tokens = try read(TokensFile.self, from: fixtureInput("tokens.json", in: directory, for: shape))
+    let prompts = parts.contains(.greedy)
+        ? try read([GreedyPrompt].self, from: fixtureInput("prompts.json", in: directory, for: shape)) : []
     let info = try modelInfo(path: modelPath, shape: shape)
     try requireRightModel(writingIn: directory, info, shortName: shape.shortName)
-    let model = try FullModel(path: modelPath, microBatch: UInt32(batchSize), hostStates: false)
+    if let greedyNames, !greedyNames.allSatisfy({ name in prompts.contains { $0.name == name } }) {
+        throw CheckError("--names takes names of \(prompts.map(\.name).joined(separator: ", ")), not "
+            + greedyNames.joined(separator: ", "))
+    }
+    let contextTokens = context ?? (names.contains(longName) ? longContextTokens : Int(FullModel.contextLength))
+    let model = try FullModel(path: modelPath, microBatch: UInt32(batchSize), hostStates: false,
+                              contextTokens: UInt32(contextTokens))
+    guard tokens.start == model.startToken else {
+        throw CheckError("tokens.json has start token \(tokens.start.map(String.init) ?? "none"), and this vocabulary wants "
+            + "\(model.startToken.map(String.init) ?? "none")")
+    }
+    for (name, ids) in Array(tokens.prompts) + names.compactMap({ name in tokens.texts[name].map { (name, $0) } }) {
+        try requireStart(ids, tokens.start, name)
+    }
     for part in parts {
         switch part {
         case .greedy:
-            var texts: [GreedyText] = []
-            for prompt in prompts {
+            // The prompts can be shared among several runs, which keep what the others wrote.
+            let url = directory.appendingPathComponent("greedy.json")
+            var texts = try greedyNames == nil ? [] : writtenTexts(in: url)
+            for prompt in prompts where greedyNames?.contains(prompt.name) != false {
                 let ids = try require(tokens.prompts[prompt.name], "no tokens for \(prompt.name)")
-                texts.append(try greedy(model, name: prompt.name, prompt: ids))
-                print("greedy \(prompt.name): \(texts.last?.written.count ?? 0) tokens")
+                let text = try greedy(model, name: prompt.name, prompt: ids, oneByOne: shape.architecture != .qwen35)
+                texts = texts.filter { $0.name != prompt.name } + [text]
+                print("greedy \(prompt.name): \(text.written.count) tokens, prompt read "
+                    + (text.promptOneByOne == true ? "one token at a time" : "in one decode"))
                 fflush(stdout)
             }
-            try write(GreedyFile(how: how(model, info, perDecode: 1), texts: texts), to: directory.appendingPathComponent("greedy.json"))
+            try write(GreedyFile(how: how(model, info, perDecode: 1), texts: texts), to: url)
         case .text(let perDecode):
             for name in names {
                 let ids = try require(tokens.texts[name], "no tokens for \(name)")
@@ -399,22 +461,30 @@ func reference(modelPath: String, directory: URL, parts: [String], texts list: S
     }
 }
 
-/// Reads the prompt in one batch and then writes one token at a time, and reads the result again in batches of 512.
-private func greedy(_ model: FullModel, name: String, prompt: [Int32]) throws -> GreedyText {
+/// Reads the prompt, writes one token at a time, and reads the result again in batches of 512. The Qwen3.5 files read the
+/// prompt in one batch; the others one token at a time, `oneByOne`, so that what is written is their exact reading.
+func greedy(_ model: FullModel, name: String, prompt: [Int32], oneByOne: Bool,
+            limit: Int = greedyLength) throws -> GreedyText {
     model.clear()
-    try watched("a decode", limit: 60) { try model.decode(prompt, at: 0, allLogits: false) }
+    let step = oneByOne ? 1 : prompt.count
+    for start in stride(from: 0, to: prompt.count, by: step) {
+        let chunk = Array(prompt[start..<min(start + step, prompt.count)])
+        try watched("a decode", limit: 60) { try model.decode(chunk, at: start, allLogits: false) }
+    }
+    // Which row of the last decode holds the scores after the prompt.
+    let afterPrompt = oneByOne ? 0 : prompt.count - 1
     var row = 0
     var written: [Int32] = []
     var top: [[Float]] = []
     var ended = false
-    while written.count < greedyLength && !ended {
-        let scores = UnsafeBufferPointer(start: try model.logits(model.target, row: row == 0 ? prompt.count - 1 : 0), count: model.vocabSize)
+    while written.count < limit && !ended {
+        let scores = UnsafeBufferPointer(start: try model.logits(model.target, row: row == 0 ? afterPrompt : 0), count: model.vocabSize)
         let best = try bestTokens(scores, count: 2)
         top.append(flat(best))
         let next = Int32(best[0].id)
         written.append(next)
         ended = model.isEnd(next)
-        if !ended && written.count < greedyLength {
+        if !ended && written.count < limit {
             try watched("a decode", limit: 60) { try model.decode([next], at: prompt.count + written.count - 1, allLogits: true) }
             row = 1
         }
@@ -424,7 +494,8 @@ private func greedy(_ model: FullModel, name: String, prompt: [Int32]) throws ->
         if position >= prompt.count - 1 { replayed.append(flat(try bestTokens(scores, count: 2))) }
     }
     let text = String(decoding: written.flatMap { model.text($0) }, as: UTF8.self)
-    return GreedyText(name: name, promptTokens: prompt, written: written, ended: ended, text: text, top: top, replayedTop: replayed)
+    return GreedyText(name: name, promptTokens: prompt, written: written, ended: ended, text: text, top: top, replayedTop: replayed,
+                      promptOneByOne: oneByOne)
 }
 
 // MARK: - The yardstick

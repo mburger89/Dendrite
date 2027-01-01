@@ -1,4 +1,5 @@
 import Accelerate
+import DendriteTestSupport
 import Foundation
 import Metal
 import Testing
@@ -188,7 +189,7 @@ private struct Draft {
         #expect(layer.count == 70 && other.count == 70)
         var worst: Float = 0
         for position in 0..<70 {
-            for head in 0..<KVCache.kvHeads {
+            for head in 0..<layer.cache.shape.kvHeads {
                 worst = max(worst, relativeError(layer.cache.keys(head: head, position: position),
                                                  other.cache.keys(head: head, position: position)),
                             relativeError(layer.cache.values(head: head, position: position),

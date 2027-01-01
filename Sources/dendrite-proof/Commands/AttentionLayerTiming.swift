@@ -6,18 +6,19 @@ import Foundation
 import Metal
 
 /// A whole attention layer with the model's weights, the piece `dendrite-check time --piece attention` times for
-/// llama.cpp, or the attention step alone on made-up queries, which needs no model. Repeats take turns between two
+/// llama.cpp, or the attention step alone on made-up queries, which needs no model and takes any tried shape. Repeats take turns between two
 /// caches, so that no weights or cache stay warm in the chip's cache. Several row counts and depths run in one go,
 /// one line of JSON each.
 enum AttentionLayerTiming: ProofCommand {
     static let name = "attention-layer"
     static let usage = """
         attention-layer [--piece layer|step] [--rows N,N] [--depth D,D] [--layers 3,7] [--path row|acceleratorFew|accelerator]
-          [--rows-per-block N] [--keys-per-step N] [--accelerator-from ROWS]
+          [--shape HEADS/KVHEADS/WIDTH] [--rows-per-block N] [--keys-per-step N] [--min-keys N] [--threads N]
+          [--accelerator-from ROWS]
           (layer: weights from $DENDRITE_MODEL)
         """
-    static let valueOptions: Set<String> = ["--piece", "--rows", "--depth", "--layers", "--path", "--rows-per-block",
-                                            "--keys-per-step",
+    static let valueOptions: Set<String> = ["--piece", "--rows", "--depth", "--layers", "--path", "--shape",
+                                            "--rows-per-block", "--keys-per-step", "--min-keys", "--threads",
                                             "--accelerator-from"]
     static let flags: Set<String> = []
 
@@ -30,8 +31,12 @@ enum AttentionLayerTiming: ProofCommand {
         }
         let rows = try list("rows", "5"), depths = try list("depth", "512")
         let capacity = (depths.max() ?? 0) + (rows.max() ?? 1)
+        let piece = try option("piece", in: arguments) ?? "layer"
+        if piece == "layer", try option("shape", in: arguments) != nil {
+            throw ProofFailure("--shape goes with --piece step; a layer has the shape of its model file")
+        }
         let gpu = try GPU()
-        switch try option("piece", in: arguments) ?? "layer" {
+        switch piece {
         case "step": try step(gpu, arguments, rows: rows, depths: depths, capacity: capacity)
         case "layer": try layer(gpu, arguments, rows: rows, depths: depths, capacity: capacity,
                                 indexes: list("layers", "3,7"))
@@ -51,8 +56,8 @@ enum AttentionLayerTiming: ProofCommand {
         return buffer
     }
 
-    private static func tuning(_ arguments: [String]) throws -> AttentionTuning {
-        var tuning = AttentionTuning()
+    private static func tuning(_ arguments: [String], for shape: AttentionShape) throws -> AttentionTuning {
+        var tuning = shape.defaultTuning
         func number(_ name: String) throws -> Int? {
             try option(name, in: arguments).map {
                 guard let value = Int($0), value > 0 else { throw ProofFailure("--\(name) takes a number above 0") }
@@ -61,24 +66,36 @@ enum AttentionLayerTiming: ProofCommand {
         }
         if let value = try number("rows-per-block") { tuning.rowsPerBlock = value }
         if let value = try number("keys-per-step") { tuning.keysPerStep = value }
+        if let value = try number("min-keys") { tuning.minKeysPerChunk = value }
+        if let value = try number("threads") { tuning.threads = value }
         if let value = try number("accelerator-from") { tuning.acceleratorFromRows = value }
         return tuning
     }
 
+    /// The first tried shape of these sizes; of the two with 32 heads over 8 the one with neighbouring pairs, whose
+    /// attention step is the other's.
+    private static func shape(_ arguments: [String]) throws -> AttentionShape {
+        let wanted = try option("shape", in: arguments) ?? "24/4/256"
+        guard let shape = AttentionShape.tried.first(where: {
+            "\($0.queryHeads)/\($0.kvHeads)/\($0.headWidth)" == wanted
+        }) else { throw ProofFailure("--shape takes heads/key heads/width of a tried shape") }
+        return shape
+    }
+
     private static func step(_ gpu: GPU, _ arguments: [String], rows: [Int], depths: [Int], capacity: Int) throws {
-        let tuning = try tuning(arguments)
+        let shape = try shape(arguments)
+        let tuning = try tuning(arguments, for: shape)
         let most = rows.max() ?? 1
-        // Made-up queries need no model, so the sizes are the 27B's.
-        let heads = HeadCounts.qwen27B, gatedWidth = heads.query * KVCache.headWidth
-        let attention = try Attention(gpu: gpu, heads: heads, maxRows: most, tuning: tuning)
+        let gatedWidth = shape.queryHeads * shape.headWidth
+        let attention = try Attention(gpu: gpu, shape: shape, maxRows: most, tuning: tuning)
         let caches = try (0..<2).map { _ in
-            let cache = try KVCache(gpu: gpu, maxTokens: capacity)
+            let cache = try KVCache(gpu: gpu, shape: shape, maxTokens: capacity)
             fillHalves(cache.keyBuffer)
             fillHalves(cache.valueBuffer)
             return cache
         }
-        let queries = try floatsBuffer(gpu, bytes: Attention.queryBytes(rows: most, heads: heads), scale: 3)
-        let gates = try floatsBuffer(gpu, bytes: most * 2 * gatedWidth * 4, scale: 3)
+        let queries = try floatsBuffer(gpu, bytes: Attention.queryBytes(rows: most, shape: shape), scale: 3)
+        let gates = shape.hasGate ? try floatsBuffer(gpu, bytes: most * 2 * gatedWidth * 4, scale: 3) : nil
         let output = try gpu.buffer(bytes: most * gatedWidth * 4)
         let stream = try CommandStream(gpu: gpu)
         var next = 0
@@ -94,7 +111,10 @@ enum AttentionLayerTiming: ProofCommand {
                     }
                 }
                 print(timed.jsonLine(piece: "attention-step", rows: count, depth: depth).dropLast()
-                    + ",\"rowsPerBlock\":\(tuning.rowsPerBlock),\"keysPerStep\":\(tuning.keysPerStep),\"acceleratorFromRows\":\(tuning.acceleratorFromRows)}")
+                    + ",\"shape\":\"\(shape.queryHeads)/\(shape.kvHeads)/\(shape.headWidth)\""
+                    + ",\"rowsPerBlock\":\(tuning.rowsPerBlock),\"keysPerStep\":\(tuning.keysPerStep)"
+                    + ",\"minKeys\":\(tuning.minKeysPerChunk),\"threads\":\(tuning.threads)"
+                    + ",\"acceleratorFromRows\":\(tuning.acceleratorFromRows)}")
                 fflush(stdout)
             }
         }
@@ -110,9 +130,10 @@ enum AttentionLayerTiming: ProofCommand {
             return path
         }
         let file = try GGUFFile(url: URL(filePath: path))
+        try requireQwen35(file, for: name)
         let most = rows.max() ?? 1
-        let tuning = try tuning(arguments)
         let configuration = try QwenConfiguration(file: file)
+        let tuning = try tuning(arguments, for: configuration.heads.attention)
         let workspace = try AttentionWorkspace(gpu: gpu, heads: configuration.heads, width: configuration.width,
                                                feedForwardWidth: configuration.feedForwardWidth, maxTokens: capacity,
                                                maxRows: most, tuning: tuning)

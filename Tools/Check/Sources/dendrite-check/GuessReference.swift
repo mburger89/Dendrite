@@ -136,9 +136,10 @@ private struct LlamaLayer: DraftingLayer {
 /// guesses agree with those of the layer driven one token at a time.
 func guesses(modelPath: String, directory: URL, out: URL, rows: Int? = nil) throws {
     // Before the model, which takes long to load.
-    let tokens = try JSONDecoder().decode(TokensFile.self, from: Data(contentsOf: fixtureInput("tokens.json", in: directory)))
-    let texts = try textNames.map { name in (name, try require(tokens.texts[name], "no tokens for \(name)")) }
     let shape = try ModelShape(path: modelPath)
+    let url = try fixtureInput("tokens.json", in: directory, for: shape)
+    let tokens = try JSONDecoder().decode(TokensFile.self, from: Data(contentsOf: url))
+    let texts = try textNames.map { name in (name, try require(tokens.texts[name], "no tokens for \(name)")) }
     let info = try modelInfo(path: modelPath, shape: shape)
     try requireRightModel(writingIn: out.deletingLastPathComponent(), info, shortName: shape.shortName, replacing: out)
     // Read as `accept` reads its prompts.

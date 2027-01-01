@@ -1,0 +1,409 @@
+The harbour office at Vellmar Point closed at six, but Ottoline Brask stayed on because the tide tables did not agree with the gauge. For nine days the water had arrived eleven minutes early. Nobody on the quay had complained; the fishing boats left when they left, and the ferry to the islands ran by a timetable printed in spring. Only the gauge noticed, and Ottoline, who had looked after it for fourteen years, did not like being the only one to notice anything.
+
+She began with the simplest explanations. The clock in the recorder could be running slow, so she compared it with the radio signal and found it correct to the second. The float could be catching on the side of its well, so she lifted the hatch, shone a torch down the pipe and watched it rise and fall without a hitch. Weed, sand, a drowned gull: none of them. By midnight she had ruled out everything that lived inside the little stone hut, which left only the sea, and the sea was not a thing one repaired.
+
+The old keeper before her had written in the margins of the logbooks. Most of it was weather and complaint, but in the volume for 1987 she found a pencil note beside three weeks of early tides: "Channel dredged off the north mole. Water finds the shorter road." A new channel had been cut this winter, too. She had watched the barge from her window and thought nothing of it. In the morning she would write to the hydrographer and ask for fresh soundings, and until the answer came she would print a small card for the door saying that the tables were, for the moment, optimistic.
+
+## A small inventory service
+
+The warehouse keeps its stock in memory and writes a journal so that a restart loses nothing. The first version is deliberately plain.
+
+```python
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class OutOfStock(Exception):
+    """Raised when more units are asked for than the shelf holds."""
+
+
+@dataclass
+class Item:
+    sku: str
+    name: str
+    quantity: int = 0
+    reorder_at: int = 5
+    tags: set[str] = field(default_factory=set)
+
+    def needs_reorder(self) -> bool:
+        return self.quantity <= self.reorder_at
+
+
+class Warehouse:
+    def __init__(self, journal: Path):
+        self.journal = journal
+        self.items: dict[str, Item] = {}
+        if journal.exists():
+            for line in journal.read_text(encoding="utf-8").splitlines():
+                self._apply(json.loads(line))
+
+    def _apply(self, event: dict) -> None:
+        kind, sku = event["kind"], event["sku"]
+        if kind == "add":
+            self.items[sku] = Item(sku, event["name"], reorder_at=event.get("reorder_at", 5))
+        elif kind == "receive":
+            self.items[sku].quantity += event["count"]
+        elif kind == "ship":
+            item = self.items[sku]
+            if item.quantity < event["count"]:
+                raise OutOfStock(f"{sku}: {item.quantity} left, {event['count']} wanted")
+            item.quantity -= event["count"]
+        else:
+            raise ValueError(f"unknown event {kind!r}")
+
+    def record(self, **event) -> None:
+        self._apply(event)  # fails before anything is written
+        with self.journal.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, sort_keys=True) + "\n")
+
+    def shortages(self) -> list[Item]:
+        return sorted((i for i in self.items.values() if i.needs_reorder()), key=lambda i: i.sku)
+```
+
+The same idea in Swift, where the compiler checks that every kind of event is handled:
+
+```swift
+enum StockEvent: Codable, Sendable {
+    case add(sku: String, name: String, reorderAt: Int)
+    case receive(sku: String, count: Int)
+    case ship(sku: String, count: Int)
+}
+
+actor Ledger {
+    private var quantities: [String: Int] = [:]
+    private(set) var history: [StockEvent] = []
+
+    func apply(_ event: StockEvent) throws {
+        switch event {
+        case .add(let sku, _, _):
+            quantities[sku] = quantities[sku] ?? 0
+        case .receive(let sku, let count):
+            quantities[sku, default: 0] += count
+        case .ship(let sku, let count):
+            guard let held = quantities[sku], held >= count else {
+                throw LedgerError.outOfStock(sku: sku, wanted: count)
+            }
+            quantities[sku] = held - count
+        }
+        history.append(event)
+    }
+
+    func quantity(of sku: String) -> Int { quantities[sku, default: 0] }
+}
+
+enum LedgerError: Error, Equatable {
+    case outOfStock(sku: String, wanted: Int)
+}
+```
+
+## Protokoll der Gartengemeinschaft
+
+Am Dienstagabend trafen sich siebzehn Mitglieder im Vereinsheim, um über das Wasser zu sprechen. Der vergangene Sommer war trocken gewesen, und die alte Pumpe am östlichen Weg hatte zweimal den Dienst versagt. Frau Hollerbach eröffnete die Sitzung mit dem Hinweis, dass die Kasse zwar nicht leer, aber auch nicht gefüllt sei: Eine neue Pumpe koste ungefähr zweitausendvierhundert Euro, die Reparatur der alten höchstens sechshundert, halte aber erfahrungsgemäß kaum länger als eine Saison.
+
+Herr Wiedenfeld schlug vor, statt der Pumpe lieber Regentonnen anzuschaffen. Jedes Dach einer Laube könne im Jahr mehrere tausend Liter sammeln, sagte er, man müsse das Wasser nur auffangen, solange es vom Himmel falle. Dagegen wandte die junge Frau Petrosjan ein, dass es im Juli eben nicht falle, und dass eine Tonne von dreihundert Litern bei Tomaten und Kürbissen nach vier Tagen leer sei. Nach längerer Aussprache, in der auch die Frage der Mücken und der Winterfestigkeit erörtert wurde, einigte man sich auf einen Kompromiss: Die Pumpe wird ersetzt, und wer eine Tonne aufstellt, erhält einen Zuschuss von zwanzig Euro.
+
+Unter dem Punkt „Verschiedenes" beschwerte sich ein Mitglied über den Hahn des Nachbargrundstücks, der bereits um halb vier krähe. Der Vorstand erklärte sich für nicht zuständig, versprach jedoch, bei Gelegenheit freundlich anzufragen. Das nächste Treffen findet am zweiten Dienstag im März statt; Kuchen bringt diesmal Familie Oduya mit.
+
+## Station readings
+
+The following figures come from five sensors along the river, sampled at noon. Levels are in centimetres above the local datum, temperatures in degrees Celsius, and turbidity in nephelometric units.
+
+| station | date | level | temp | turbidity | battery |
+| --- | --- | --- | --- | --- | --- |
+| Alder Weir | 2027-03-01 | 142.6 | 6.8 | 12.4 | 3.91 |
+| Alder Weir | 2027-03-02 | 151.0 | 6.5 | 27.9 | 3.90 |
+| Alder Weir | 2027-03-03 | 188.3 | 5.9 | 96.2 | 3.88 |
+| Birch Ford | 2027-03-01 | 87.2 | 7.1 | 8.0 | 4.05 |
+| Birch Ford | 2027-03-02 | 90.5 | 7.0 | 14.6 | 4.04 |
+| Birch Ford | 2027-03-03 | 133.9 | 6.2 | 71.5 | 4.02 |
+| Cray Bridge | 2027-03-01 | 210.4 | 6.4 | 15.3 | 3.52 |
+| Cray Bridge | 2027-03-02 | 214.8 | 6.3 | 19.8 | 3.47 |
+| Cray Bridge | 2027-03-03 | 266.1 | 5.7 | 104.0 | 3.31 |
+| Dunmere | 2027-03-01 | 54.9 | 8.3 | 4.2 | 4.11 |
+| Dunmere | 2027-03-02 | 55.1 | 8.2 | 4.5 | 4.11 |
+| Dunmere | 2027-03-03 | 79.0 | 7.4 | 38.7 | 4.09 |
+| Elver Lock | 2027-03-01 | 301.7 | 6.0 | 22.1 | 3.76 |
+| Elver Lock | 2027-03-02 | 303.2 | 6.0 | 23.0 | 3.75 |
+| Elver Lock | 2027-03-03 | 349.8 | 5.4 | 88.8 | 3.72 |
+
+```json
+{"alerts": [
+  {"station": "Cray Bridge", "kind": "battery", "value": 3.31, "threshold": 3.40, "since": "2027-03-03T12:00:00Z"},
+  {"station": "Alder Weir", "kind": "rise", "value": 37.3, "threshold": 25.0, "since": "2027-03-03T12:00:00Z"},
+  {"station": "Birch Ford", "kind": "rise", "value": 43.4, "threshold": 25.0, "since": "2027-03-03T12:00:00Z"}
+ ],
+ "checked": 15, "missing": 0}
+```
+
+The pattern is the usual one after rain in the uplands. Dunmere, which is fed by a spring, hardly moves for two days and then rises late. Elver Lock is held by its gates and therefore changes less in proportion than the open stretches. The battery at Cray Bridge is the only real fault: its panel faces north and has been shaded since the scaffolding went up on the toll house. A visit should be arranged before the end of the week, with a spare cell and a longer cable so that the panel can be moved to the parapet.
+
+## Reading the numbers
+
+A short query gives the daily change at each station, which is what the warning rule actually looks at:
+
+```sql
+SELECT station,
+       date,
+       level - LAG(level) OVER (PARTITION BY station ORDER BY date) AS rise,
+       turbidity
+FROM readings
+WHERE date BETWEEN '2027-03-01' AND '2027-03-03'
+ORDER BY station, date;
+```
+
+The rule itself is crude. A rise of more than twenty-five centimetres in a day raises an alert, whatever the station, although twenty-five centimetres at Dunmere is a great deal of water and at Elver Lock it is almost nothing. A better rule would compare each rise with what that station has done before, say the ninety-ninth percentile of its own daily changes over the last five years. That needs five years of clean data, and the archive from before 2024 was typed in by hand, with some days entered twice and a whole August missing. Cleaning it is dull work, which is why it has not been done, and why the crude rule is still in service.
+
+## A letter
+
+Dear Mr. Achterberg,
+
+thank you for the soundings, which arrived on Friday. They confirm what the gauge suggested: the dredged channel has lowered the sill by almost a metre at the northern end, and the flood now reaches the inner basin by the shorter way. I have recalculated the harmonic constants from the last twenty-nine days of record. It is a short series and I would not trust the smaller terms, but the principal lunar component has plainly shifted its phase by about five and a half degrees, which accounts for the eleven minutes within the error of my pencil.
+
+I propose that we publish a correction for the remainder of the year and compute proper new tables once a full twelve months have been observed. In the meantime the ferry company should be told, since their evening crossing in September falls close to low water, and eleven minutes there is the difference between a comfortable berth and a scraped keel. I enclose a copy of the old keeper's note. It seems he met the same thing forty years ago, solved it with one line, and then forgot to tell anybody.
+
+With kind regards,
+Ottoline Brask
+
+## Nachtrag aus dem Vereinsheim
+
+Die neue Pumpe wurde an einem Samstag im April geliefert. Drei Männer und zwei Frauen brauchten den ganzen Vormittag, um das Fundament zu ebnen, die Saugleitung zu entlüften und den Schalter so anzubringen, dass ihn Kinder nicht erreichen. Als das Wasser zum ersten Mal aus dem Hahn schoss, braun vom Rost der alten Rohre und dann allmählich klar, klatschte jemand, und Herr Wiedenfeld bemerkte trocken, dass seine Regentonne trotzdem billiger gewesen sei. Die Abrechnung liegt beim Kassenwart zur Einsicht aus: 2.387,50 Euro für das Gerät, 164,20 Euro für Schläuche und Dichtungen, und eine Kiste Limonade, die niemand auf die Rechnung setzen wollte.
+
+## Questions for the next meeting
+
+1. Who reads the gauge when the keeper is away, and do they know where the key hangs?
+2. Should the journal be compacted once a month, or is a file of a few
+
+The orchard behind the old schoolhouse had not been pruned in eleven years when Hollis Penner took it over, and the first thing they learned was that a neglected apple tree does not die. It simply grows in every direction at once. Branches crossed and rubbed, water shoots stood up in thick green fences, and the fruit, when it came, was small, sour and mostly out of reach. A neighbour advised cutting the whole lot down and planting something young. Hollis bought a saw instead.
+
+The work went slowly, because a tree can only lose about a third of its crown in one winter without answering with a panic of new growth. So each February they walked the rows with chalk and marked what would go: first the dead wood, then anything diseased, then the branches that grew back toward the trunk. After that came the harder choices, between two healthy limbs that wanted the same patch of light. They kept a notebook. Tree seven, on the north corner, got a page to itself, because nobody could say what variety it was. Its apples were russeted, rough to the touch, and tasted faintly of pear.
+
+By the fourth autumn the yield had tripled, and people from the village began to stop at the gate. An elderly man, who had attended the school as a boy, said the children were once paid in apples for sweeping the floor, and that the teacher had grafted some of the trees during the war, when sugar was scarce and anything sweet was precious. He could not remember which ones. Hollis wrote that down too.
+
+It would be pleasant to report that tree seven turned out to be a lost variety of great value. In fact a specialist from the county collection looked at the leaves, cut a fruit in half, counted the seeds and said that it was probably a seedling, one of a kind, the accidental child of two ordinary parents. There was no name for it because there had never been a reason to give one. Hollis considered this for a while and then took cuttings anyway. A thing did not need to be rare in the catalogue to be worth keeping, they said; it only needed to be good, and to be somewhere that someone would look after it. The grafts took in the spring, nine out of twelve, which the specialist admitted was better than their own average, and the notebook gained a new heading at the top of a clean page, followed by the date and
+
+import Foundation
+
+/// A booking of one room for part of a day. Minutes are counted from midnight.
+struct Booking: Codable, Hashable, Sendable {
+    let room: String
+    let start: Int
+    let end: Int
+    var owner: String
+    var attendees: [String] = []
+
+    var minutes: Int { end - start }
+
+    func overlaps(_ other: Booking) -> Bool {
+        room == other.room && start < other.end && other.start < end
+    }
+}
+
+enum ScheduleError: Error, CustomStringConvertible {
+    case empty(Booking)
+    case taken(by: Booking)
+
+    var description: String {
+        switch self {
+        case .empty(let booking): "the booking of \(booking.room) has no length"
+        case .taken(let other): "\(other.room) is taken by \(other.owner) from \(clock(other.start)) to \(clock(other.end))"
+        }
+    }
+}
+
+func clock(_ minute: Int) -> String {
+    String(format: "%02d:%02d", minute / 60, minute % 60)
+}
+
+actor Schedule {
+    private var days: [Int: [Booking]] = [:]
+
+    func add(_ booking: Booking, on day: Int) throws {
+        guard booking.minutes > 0 else { throw ScheduleError.empty(booking) }
+        var list = days[day, default: []]
+        if let clash = list.first(where: { $0.overlaps(booking) }) {
+            throw ScheduleError.taken(by: clash)
+        }
+        let index = list.firstIndex { $0.start > booking.start } ?? list.endIndex
+        list.insert(booking, at: index)
+        days[day] = list
+    }
+
+    /// The free stretches of a room between eight in the morning and six in the evening.
+    func gaps(in room: String, on day: Int) -> [Range<Int>] {
+        var free: [Range<Int>] = []
+        var cursor = 8 * 60
+        for booking in days[day, default: []] where booking.room == room {
+            if booking.start > cursor { free.append(cursor..<booking.start) }
+            cursor = max(cursor, booking.end)
+        }
+
+Stock list of the old mill, taken by hand.
+
+| nr | item | room | count | checked by | day |
+| --- | --- | --- | --: | --- | --- |
+| 1 | felt | Cedar | 133 | Aurel | 3 June |
+| 2 | linen | Cedar | 107 | Kim | 5 April |
+| 3 | rope | Cedar | 56 | Robin | 26 March |
+| 4 | jars | Hazel | 206 | Mirela | 8 April |
+| 5 | seed trays | Alder | 152 | Noor | 8 April |
+| 6 | nails | Larch | 113 | Kim | 3 April |
+| 7 | seed trays | Rowan | 34 | Dana | 5 March |
+| 8 | rope | Rowan | 45 | Iver | 19 March |
+| 9 | jars | Cedar | 172 | Iver | 6 March |
+| 10 | jars | Cedar | 72 | Wen | 23 April |
+| 11 | rope | Hazel | 38 | Iver | 11 April |
+| 12 | clay pots | Birch | 109 | Noor | 7 June |
+| 13 | felt | Alder | 213 | Tobias | 17 April |
+| 14 | lamp oil | Birch | 96 | Noor | 1 May |
+| 15 | felt | Alder | 12 | Tobias | 11 April |
+| 16 | clay pots | Birch | 45 | Wen | 8 March |
+| 17 | jars | Rowan | 45 | Tobias | 23 May |
+| 18 | felt | Alder | 80 | Tobias | 12 June |
+| 19 | seed trays | Larch | 162 | Wen | 7 May |
+| 20 | linen | Larch | 213 | Iver | 21 April |
+| 21 | felt | Birch | 120 | Mirela | 19 May |
+| 22 | lamp oil | Rowan | 164 | Mirela | 28 March |
+| 23 | clay pots | Alder | 91 | Iver | 10 May |
+| 24 | nails | Birch | 34 | Sasha | 21 April |
+| 25 | seed trays | Larch | 70 | Mirela | 8 May |
+| 26 | lamp oil | Hazel | 177 | Wen | 4 June |
+| 27 | rope | Hazel | 169 | Iver | 23 April |
+| 28 | seed trays | Larch | 157 | Robin | 4 April |
+
+Gauge log of the mill race, one line for each reading.
+
+2027-05-01 06:48  gauge=A  level=42.0 cm  water=6.7 C  note=weed at the grate
+2027-05-01 08:18  gauge=B  level=42.9 cm  water=7.4 C  note=drift
+2027-05-01 10:48  gauge=B  level=43.0 cm  water=9.6 C  note=ok
+2027-05-01 12:02  gauge=A  level=43.6 cm  water=7.7 C  note=drift
+2027-05-01 14:49  gauge=B  level=42.1 cm  water=13.9 C  note=drift
+2027-05-01 16:26  gauge=A  level=40.8 cm  water=6.3 C  note=ok
+2027-05-01 18:55  gauge=B  level=39.4 cm  water=10.9 C  note=weed at the grate
+2027-05-01 20:33  gauge=B  level=39.1 cm  water=13.9 C  note=ok
+2027-05-02 06:10  gauge=A  level=38.2 cm  water=9.1 C  note=ok
+2027-05-02 08:35  gauge=A  level=39.4 cm  water=12.5 C  note=drift
+2027-05-02 10:22  gauge=C  level=39.6 cm  water=13.0 C  note=ok
+2027-05-02 12:06  gauge=A  level=41.3 cm  water=8.0 C  note=ok
+2027-05-02 14:34  gauge=C  level=40.7 cm  water=9.7 C  note=rain
+2027-05-02 16:53  gauge=C  level=42.1 cm  water=6.9 C  note=sluice moved
+2027-05-02 18:55  gauge=B  level=42.9 cm  water=13.1 C  note=ok
+2027-05-02 20:30  gauge=C  level=43.8 cm  water=6.9 C  note=ok
+2027-05-03 06:21  gauge=B  level=45.0 cm  water=12.3 C  note=ok
+2027-05-03 08:30  gauge=B  level=46.4 cm  water=6.0 C  note=ok
+2027-05-03 10:53  gauge=A  level=45.5 cm  water=11.6 C  note=ok
+2027-05-03 12:49  gauge=C  level=45.6 cm  water=9.1 C  note=weed at the grate
+2027-05-03 14:45  gauge=C  level=46.5 cm  water=11.9 C  note=ok
+2027-05-03 16:27  gauge=B  level=46.2 cm  water=11.6 C  note=rain
+2027-05-03 18:04  gauge=A  level=44.6 cm  water=11.7 C  note=sluice moved
+2027-05-03 20:33  gauge=C  level=43.4 cm  water=11.6 C  note=weed at the grate
+2027-05-04 06:35  gauge=A  level=42.0 cm  water=12.4 C  note=ok
+2027-05-04 08:01  gauge=B  level=41.9 cm  water=13.3 C  note=ok
+2027-05-04 10:07  gauge=B  level=43.4 cm  water=10.7 C  note=rain
+2027-05-04 12:00  gauge=C  level=43.1 cm  water=13.6 C  note=drift
+2027-05-04 14:30  gauge=B  level=42.1 cm  water=12.4 C  note=drift
+2027-05-04 16:46  gauge=B  level=41.7 cm  water=13.5 C  note=ok
+2027-05-04 18:50  gauge=A  level=41.9 cm  water=13.2 C  note=ok
+2027-05-04 20:26  gauge=C  level=42.7 cm  water=7.3 C  note=weed at the grate
+2027-05-05 06:08  gauge=B  level=43.8 cm  water=13.9 C  note=weed at the grate
+2027-05-05 08:02  gauge=C  level=43.7 cm  water=8.2 C  note=rain
+2027-05-05 10:28  gauge=B  level=44.7 cm  water=12.7 C  note=ok
+2027-05-05 12:55  gauge=C  level=44.1 cm  water=9.4 C  note=ok
+2027-05-05 14:45  gauge=C  level=45.1 cm  water=12.8 C  note=ok
+2027-05-05 16:35  gauge=B  level=46.3 cm  water=12.2 C  note=ok
+2027-05-05 18:41  gauge=C  level=47.9 cm  water=7.5 C  note=ok
+2027-05-05 20:12  gauge=A  level=46.9 cm  water=7.9 C  note=drift
+2027-05-06 06:50  gauge=A  level=46.7 cm  water=9.8 C  note=ok
+2027-05-06 08:44  gauge=B  level=47.9 cm  water=12.6 C  note=rain
+2027-05-06 10:16  gauge=C  level=46.8 cm  water=11.7 C  note=sluice moved
+2027-05-06 12:34  gauge=B  level=45.7 cm  water=7.0 C  note=ok
+2027-05-06 14:07  gauge=A  level=46.2 cm  water=6.2 C  note=drift
+2027-05-06 16:46  gauge=B  level=47.6 cm  water=11.4 C  note=ok
+2027-05-06 18:49  gauge=A  level=49.3 cm  water=6.1 C  note=ok
+2027-05-06 20:07  gauge=C  level=48.4 cm  water=13.8 C  note=weed at the grate
+2027-05-07 06:15  gauge=C  level=47.4 cm  water=12.1 C  note=weed at the grate
+2027-05-07 08:09  gauge=A  level=46.9 cm  water=12.7 C  note=ok
+2027-05-07 10:42  gauge=A  level=48.0 cm  water=12.1 C  note=ok
+2027-05-07 12:32  gauge=A  level=46.6 cm  water=11.4 C  note=weed at the grate
+2027-05-07 14:45  gauge=A  level=45.6 cm  water=7.8 C  note=rain
+2027-05-07 16:23  gauge=C  level=46.6 cm  water=11.0 C  note=weed at the grate
+2027-05-07 18:48  gauge=A  level=46.2 cm  water=11.2 C  note=ok
+2027-05-07 20:18  gauge=C  level=45.6 cm  water=9.4 C  note=ok
+2027-05-08 06:27  gauge=B  level=44.9 cm  water=6.4 C  note=ok
+2027-05-08 08:44  gauge=B  level=44.3 cm  water=8.2 C  note=rain
+2027-05-08 10:06  gauge=B  level=43.9 cm  water=8.5 C  note=rain
+2027-05-08 12:13  gauge=C  level=44.0 cm  water=6.6 C  note=ok
+2027-05-08 14:44  gauge=B  level=45.3 cm  water=8.5 C  note=ok
+2027-05-08 16:24  gauge=C  level=44.4 cm  water=11.4 C  note=ok
+2027-05-08 18:45  gauge=A  level=44.0 cm  water=7.6 C  note=rain
+2027-05-08 20:12  gauge=C  level=44.7 cm  water=10.5 C  note=sluice moved
+2027-05-09 06:05  gauge=C  level=43.9 cm  water=8.6 C  note=sluice moved
+2027-05-09 08:51  gauge=A  level=42.7 cm  water=9.9 C  note=sluice moved
+2027-05-09 10:15  gauge=C  level=42.9 cm  water=6.0 C  note=rain
+2027-05-09 12:49  gauge=C  level=44.3 cm  water=7.7 C  note=ok
+2027-05-09 14:00  gauge=B  level=42.8 cm  water=12.2 C  note=sluice moved
+2027-05-09 16:27  gauge=A  level=42.2 cm  water=13.2 C  note=drift
+
+From the warden's diary.
+
+While the others were at lunch, Kim sat on the step and sorted the old keys by size, and said nothing about it until supper. When the sluice was opened, Aurel wrote a letter to the county about the weir, which took far longer than expected. Two days after the fair, Aurel counted the sacks twice and found one missing, and then the rain came down all at once. While the others were at lunch, Robin walked the length of the race with a long stick, and then the rain came down all at once.
+
+Before the frost returned, Robin wrote a letter to the county about the weir, and the dog watched the whole time. Late in the afternoon, Mirela wrote a letter to the county about the weir, because the book said it had to be done in spring. Before the frost returned, Dana sat on the step and sorted the old keys by size, and then the rain came down all at once. On the first dry morning, Noor counted the sacks twice and found one missing, which took far longer than expected.
+
+Late in the afternoon, Kim counted the sacks twice and found one missing, because the book said it had to be done in spring. On the first dry morning, Dana oiled the wheel and listened to it turn, which took far longer than expected. When the sluice was opened, Dana wrote a letter to the county about the weir, and then the rain came down all at once. Late in the afternoon, Mirela counted the sacks twice and found one missing, and then the rain came down all at once.
+
+Before the frost returned, Aurel oiled the wheel and listened to it turn, although nobody had asked for it. Before the frost returned, Wen oiled the wheel and listened to it turn, and the dog watched the whole time. On the first dry morning, Noor wrote a letter to the county about the weir, because the book said it had to be done in spring. Before the frost returned, Aurel oiled the wheel and listened to it turn, because the book said it had to be done in spring.
+
+On the first dry morning, Robin mended the grate where a branch had bent it, which took far longer than expected. Before the frost returned, Iver sat on the step and sorted the old keys by size, because the book said it had to be done in spring. On the first dry morning, Tobias walked the length of the race with a long stick, although nobody had asked for it. Before the frost returned, Aurel oiled the wheel and listened to it turn, and said nothing about it until supper.
+
+When the sluice was opened, Mirela sat on the step and sorted the old keys by size, and then the rain came down all at once. On the first dry morning, Robin walked the length of the race with a long stick, and then the rain came down all at once. Before the frost returned, Mirela sat on the step and sorted the old keys by size, and said nothing about it until supper. On the first dry morning, Wen wrote a letter to the county about the weir, and then the rain came down all at once.
+
+When the sluice was opened, Iver counted the sacks twice and found one missing, and then the rain came down all at once. Late in the afternoon, Wen wrote a letter to the county about the weir, and then the rain came down all at once. Late in the afternoon, Robin wrote a letter to the county about the weir, although nobody had asked for it. Before the frost returned, Sasha sat on the step and sorted the old keys by size, and said nothing about it until supper.
+
+While the others were at lunch, Sasha wrote a letter to the county about the weir, which took far longer than expected. When the sluice was opened, Wen wrote a letter to the county about the weir, and then the rain came down all at once. Late in the afternoon, Tobias mended the grate where a branch had bent it, because the book said it had to be done in spring. Late in the afternoon, Mirela sat on the step and sorted the old keys by size, because the book said it had to be done in spring.
+
+While the others were at lunch, Tobias counted the sacks twice and found one missing, although nobody had asked for it. Late in the afternoon, Tobias wrote a letter to the county about the weir, and said nothing about it until supper. While the others were at lunch, Aurel oiled the wheel and listened to it turn, although nobody had asked for it. While the others were at lunch, Kim walked the length of the race with a long stick, and said nothing about it until supper.
+
+The helpers that turn the readings into the monthly sheet:
+
+```swift
+/// The level of one month in cm, without the first day.
+func monthlyLevel(_ values: [Double], limit: Double = 157) -> (mean: Double, over: Int)? {
+    guard !values.isEmpty else { return nil }
+    var sum = 0.0
+    var over = 0
+    for value in values where value.isFinite {
+        sum += value
+        if value > limit { over += 1 }
+    }
+    return (sum / Double(values.count), over)
+}
+
+/// The water of one month in degrees, without the first day.
+func monthlyWater(_ values: [Double], limit: Double = 728) -> (mean: Double, over: Int)? {
+    guard !values.isEmpty else { return nil }
+    var sum = 0.0
+    var over = 0
+    for value in values where value.isFinite {
+        sum += value
+        if value > limit { over += 1 }
+    }
+    return (sum / Double(values.count), over)
+}
+
+/// The flow of one month in litres, as the warden wrote it.
+func monthlyFlow(_ values: [Double], limit: Double = 57) -> (mean: Double, over: Int)? {
+    guard !values.isEmpty else { return nil }
+    var sum = 0
+    var over = 0
+    for value in values where value.isFinite {
+        sum += value
+        if value > limit { over += 2 }
+    }
+    return (sum / Double(values.count), over)
+}
+
+/// The rain of one month in mm, counted by hand.
+func monthlyRain(_ values: [Double], limit: Double = 682) -> (mean: Double, over: Int)? {
+    guard !values.isEmpty else { return nil }
+    var sum

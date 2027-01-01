@@ -48,6 +48,25 @@ final class GuessingLayer {
 
     var matrices: [WeightMatrix] { layer.matrices + [ehProj] }
 
+    /// The lengths of the layer's buffers of rows: `states`, `joined` and `headRow`.
+    private static func lengths(width: Int, maxRows: Int) -> (states: Int, joined: Int, headRow: Int) {
+        let row = width * MemoryLayout<Float>.stride
+        return ((maxRows + 1) * row, maxRows * 2 * row, row)
+    }
+
+    private static func scoresBytes(vocabulary: Int) -> Int { vocabulary * MemoryLayout<Float>.stride }
+
+    /// What the layer's buffers take: three norms, its attention layer, its rows, and what scores a guess. With
+    /// `quick`, that is the quick head over the output table's `width` weights a row.
+    static func bytes(configuration: QwenConfiguration, maxTokens: Int, maxRows: Int, quick: Bool) -> Int {
+        let width = configuration.width, lengths = lengths(width: width, maxRows: maxRows)
+        return 3 * width * MemoryLayout<Float>.stride
+            + AttentionLayer.bytes(shape: configuration.heads.attention, width: width, maxTokens: maxTokens)
+            + lengths.states + lengths.joined + lengths.headRow
+            + (quick ? QuickHead.bytes(tokens: configuration.vocabulary, inputs: width)
+                : scoresBytes(vocabulary: configuration.vocabulary))
+    }
+
     init(gpu: GPU, file: GGUFFile, workspace: AttentionWorkspace, configuration: QwenConfiguration,
          mapped: (any MTLBuffer)? = nil, quickOver output: WeightMatrix? = nil) throws {
         let index = configuration.layers, width = configuration.width
@@ -73,15 +92,15 @@ final class GuessingLayer {
         headNorm = try vector("shared_head_norm")
         layer = try AttentionLayer(workspace: workspace, file: file, index: index, mapped: mapped)
 
-        let row = width * MemoryLayout<Float>.stride
-        states = try gpu.buffer(bytes: (shared.maxRows + 1) * row)
-        joined = try gpu.buffer(bytes: shared.maxRows * 2 * row)
-        headRow = try gpu.buffer(bytes: row)
+        let lengths = Self.lengths(width: width, maxRows: shared.maxRows)
+        states = try gpu.buffer(bytes: lengths.states)
+        joined = try gpu.buffer(bytes: lengths.joined)
+        headRow = try gpu.buffer(bytes: lengths.headRow)
         if let output {
             scores = nil
             quick = try QuickHead(gpu: gpu, weights: output)
         } else {
-            scores = try gpu.buffer(bytes: configuration.vocabulary * MemoryLayout<Float>.stride)
+            scores = try gpu.buffer(bytes: Self.scoresBytes(vocabulary: configuration.vocabulary))
             quick = nil
         }
         reset()
@@ -141,6 +160,18 @@ final class GuessingLayer {
         stateRow = 0
         states.contents().initializeMemory(as: UInt8.self, repeating: 0, count: rowBytes)
         layer.rewind(to: 0)
+    }
+
+    /// The state after the last token that stands, a row of the model's width. The GPU must be done.
+    func copyState(to bytes: UnsafeMutableRawPointer) {
+        bytes.copyMemory(from: states.contents() + stateRow * rowBytes, byteCount: rowBytes)
+    }
+
+    /// Takes such a state for `position`, up to which the layer's keys and values are stored.
+    func takeState(_ bytes: UnsafeRawPointer, position: Int) {
+        states.contents().copyMemory(from: bytes, byteCount: rowBytes)
+        stateRow = 0
+        layer.assumeStored(position)
     }
 
     /// `shared_head_norm` of the layer's rows, which the output table scores. It ends ordered.

@@ -1,14 +1,15 @@
 // Causal attention with an online softmax.
 //
-// Compiled for a model's head counts (`HeadCounts`): DNR_QUERY_HEADS query heads over 4 key/value heads.
+// Compiled for a model's `AttentionShape`: DNR_QUERY_HEADS query heads over DNR_KV_HEADS key/value heads, each of
+// DNR_HEAD_WIDTH values, and a gate or none (DNR_GATE).
 //
 // One `attend` threadgroup takes one key/value head, a block of query rows (PER_KV query heads each) and a chunk of the
-// stored keys. The queries lie as [kv head][row][PER_KV heads][256], so a block's queries are neighbours and its tiles
+// stored keys. The queries lie as [kv head][row][PER_KV heads][WIDTH], so a block's queries are neighbours and its tiles
 // of 8 load straight from them, in float. Rounded to half, as llama.cpp does it, the result moves by up to 4e-4.
 // It goes through the keys in steps: score a step with 8x8 simdgroup matrices (queries x keys), turn the
 // scores into weights against the largest score so far (threadgroup memory), rescale the sums it already has, and add
 // weights x values. Every simdgroup keeps its own 8x8 tiles of the sums in registers from start to end.
-// `attend_merge` joins the chunks and applies the gate.
+// `attend_merge` joins the chunks and applies the gate where there is one.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -25,9 +26,18 @@ struct AttentionParameters {
 };
 
 constant constexpr uint QUERY_HEADS = DNR_QUERY_HEADS;
-constant constexpr uint PER_KV = QUERY_HEADS / 4;    // query heads that read each key/value head
+constant constexpr uint PER_KV = QUERY_HEADS / DNR_KV_HEADS;    // query heads that read each key/value head
+constant constexpr uint WIDTH = DNR_HEAD_WIDTH;
+constant constexpr uint PARTS = WIDTH / 8;    // parts of the sums of a tile of 8 queries, 8 values each
+constant constexpr uint QUADS = WIDTH / 4;    // float4s of a head
 constant float NO_SCORE = -1e30f;
+#if DNR_HEAD_WIDTH == 256
 constant float SCORE_SCALE = 1.0f / 16.0f;  // 1 / sqrt(256)
+#elif DNR_HEAD_WIDTH == 128
+constant float SCORE_SCALE = 0.08838834764831845f;  // 1 / sqrt(128)
+#else
+#error "no score scale for this head width"
+#endif
 
 kernel void attend(const device float* queries [[buffer(0)]],
                    const device half* keys [[buffer(1)]],
@@ -55,7 +65,7 @@ kernel void attend(const device float* queries [[buffer(0)]],
     const uint padded = tiles * 8;             // The last tile may read a few queries past the block; unused.
     const uint step = p.keys_per_step;
 
-    const device float* q = queries + (kv * p.rows + first_row) * PER_KV * 256;
+    const device float* q = queries + (kv * p.rows + first_row) * PER_KV * WIDTH;
     for (uint i = thread_index; i < tiles * 64; i += threads) rescale[i] = 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -64,12 +74,13 @@ kernel void attend(const device float* queries [[buffer(0)]],
     float largest = NO_SCORE;
     float total = 0;
 
-    simdgroup_float8x8 part[64];
-    const uint all_parts = tiles * 32;
+    // At most 4 tiles, over at least 2 simdgroups.
+    simdgroup_float8x8 part[2 * PARTS];
+    const uint all_parts = tiles * PARTS;
     for (uint t = group, i = 0; t < all_parts; t += groups, i++) part[i] = make_filled_simdgroup_matrix<float, 8, 8>(0);
 
-    const device half* key_head = keys + kv * p.capacity * 256;
-    const device half* value_head = values + kv * p.capacity * 256;
+    const device half* key_head = keys + kv * p.capacity * WIDTH;
+    const device half* value_head = values + kv * p.capacity * WIDTH;
     const uint first_key = chunk * p.keys_per_chunk;
     const uint last_key = min(first_key + p.keys_per_chunk, p.position + first_row + block_rows);
 
@@ -81,11 +92,11 @@ kernel void attend(const device float* queries [[buffer(0)]],
             const uint qt = t / key_tiles;
             const uint kt = t % key_tiles;
             simdgroup_float8x8 score = make_filled_simdgroup_matrix<float, 8, 8>(0);
-            for (uint d = 0; d < 256; d += 8) {
+            for (uint d = 0; d < WIDTH; d += 8) {
                 simdgroup_float8x8 a;
                 simdgroup_half8x8 b;
-                simdgroup_load(a, q + qt * 8 * 256 + d, 256);
-                simdgroup_load(b, key_head + (start + kt * 8) * 256 + d, 256, ulong2(0), true);
+                simdgroup_load(a, q + qt * 8 * WIDTH + d, WIDTH);
+                simdgroup_load(b, key_head + (start + kt * 8) * WIDTH + d, WIDTH, ulong2(0), true);
                 simdgroup_multiply_accumulate(score, a, b, score);
             }
             simdgroup_store(score, scores + qt * 8 * step + kt * 8, step);
@@ -114,8 +125,8 @@ kernel void attend(const device float* queries [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint t = group, i = 0; t < all_parts; t += groups, i++) {
-            const uint qt = t / 32;
-            const uint d = (t % 32) * 8;
+            const uint qt = t / PARTS;
+            const uint d = (t % PARTS) * 8;
             simdgroup_float8x8 diagonal, sum;
             simdgroup_load(diagonal, rescale + qt * 64, 8);
             simdgroup_multiply(sum, diagonal, part[i]);
@@ -123,7 +134,7 @@ kernel void attend(const device float* queries [[buffer(0)]],
                 simdgroup_float8x8 weights;
                 simdgroup_half8x8 value;
                 simdgroup_load(weights, scores + qt * 8 * step + kt * 8, step);
-                simdgroup_load(value, value_head + (start + kt * 8) * 256 + d, 256);
+                simdgroup_load(value, value_head + (start + kt * 8) * WIDTH + d, WIDTH);
                 simdgroup_multiply_accumulate(sum, weights, value, sum);
             }
             part[i] = sum;
@@ -132,16 +143,18 @@ kernel void attend(const device float* queries [[buffer(0)]],
     }
 
     const uint unit = (kv * p.blocks + block) * p.chunks + chunk;
-    device float* out = sums + unit * p.queries_per_unit * 256;
+    device float* out = sums + unit * p.queries_per_unit * WIDTH;
     for (uint t = group, i = 0; t < all_parts; t += groups, i++) {
-        simdgroup_store(part[i], out + (t / 32) * 8 * 256 + (t % 32) * 8, 256);
+        simdgroup_store(part[i], out + (t / PARTS) * 8 * WIDTH + (t % PARTS) * 8, WIDTH);
     }
     if (thread_index < count) statistics[unit * p.queries_per_unit + thread_index] = float2(largest, total);
 }
 
 kernel void attend_merge(const device float4* sums [[buffer(0)]],
                          const device float2* statistics [[buffer(1)]],
+#if DNR_GATE
                          const device float4* qg [[buffer(2)]],
+#endif
                          device float4* output [[buffer(3)]],
                          constant AttentionParameters& p [[buffer(4)]],
                          uint2 position [[threadgroup_position_in_grid]],
@@ -163,9 +176,13 @@ kernel void attend_merge(const device float4* sums [[buffer(0)]],
         const uint at = (first_unit + c) * p.queries_per_unit + query;
         const float2 stat = statistics[at];
         const float share = exp(stat.x - largest);
-        sum += share * sums[at * 64 + i];
+        sum += share * sums[at * QUADS + i];
         total += share * stat.y;
     }
-    const float4 gate = qg[(row * QUERY_HEADS + head) * 128 + 64 + i];
-    output[(row * QUERY_HEADS + head) * 64 + i] = sum / total / (1.0f + exp(-gate));
+#if DNR_GATE
+    const float4 gate = qg[(row * QUERY_HEADS + head) * 2 * QUADS + QUADS + i];
+    output[(row * QUERY_HEADS + head) * QUADS + i] = sum / total / (1.0f + exp(-gate));
+#else
+    output[(row * QUERY_HEADS + head) * QUADS + i] = sum / total;
+#endif
 }

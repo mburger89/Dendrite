@@ -6,6 +6,8 @@ import Metal
 /// It takes any number of rows, one after another, each reading the weights again.
 final class MatMulRow: MatMulKernel {
     private let library: KernelLibrary
+    /// The split the speed measurements try in place of the table's, for every matrix; nil outside them.
+    var tried: Int?
 
     /// The simdgroups that share one output row. Three read the weights of one token about 3 % faster than one, on an M6.
     static let simdgroups = 3
@@ -31,7 +33,8 @@ final class MatMulRow: MatMulKernel {
 
     var made: Int { library.pipelineCount }
 
-    func prepare(_ w: WeightMatrix, maxRows: Int) throws {
+    /// This path computes in float, so large inputs need nothing of their own here.
+    func prepare(_ w: WeightMatrix, maxRows: Int, largeInputs: Bool) throws {
         _ = try pipeline(w)
     }
 
@@ -50,14 +53,20 @@ final class MatMulRow: MatMulKernel {
         }
     }
 
+    /// What this kernel shares a row among: the table's, or the one tried.
+    func split(_ type: TensorType, inputs: Int) -> Int { tried ?? Self.simdgroups(type, inputs: inputs) }
+
     /// The split a pipeline can hold: the wanted one, or three where it allows too few threads for that.
     static func simdgroups(_ wanted: Int, mostThreads: Int) -> Int {
         32 * wanted <= mostThreads ? wanted : simdgroups
     }
 
+    /// The split `w` is really shared by.
+    func used(_ w: WeightMatrix) throws -> Int { threadsPerRow(w, try pipeline(w)) / 32 }
+
     /// The threads that make one output of this matrix with this pipeline.
-    private static func threadsPerRow(_ w: WeightMatrix, _ pipeline: any MTLComputePipelineState) -> Int {
-        32 * simdgroups(simdgroups(w.type, inputs: w.inputs), mostThreads: pipeline.maxTotalThreadsPerThreadgroup)
+    private func threadsPerRow(_ w: WeightMatrix, _ pipeline: any MTLComputePipelineState) -> Int {
+        32 * Self.simdgroups(split(w.type, inputs: w.inputs), mostThreads: pipeline.maxTotalThreadsPerThreadgroup)
     }
 
     /// The name of a type in the second row kernel's, or nil for the types of the first one.
@@ -73,19 +82,19 @@ final class MatMulRow: MatMulKernel {
     private func pipeline(_ w: WeightMatrix) throws -> any MTLComputePipelineState {
         if let format = Self.newer(w.type) {
             let pipeline = try library.pipeline("matmul_rows_\(format)", constants: [:])
-            try Self.check(pipeline, threads: Self.threadsPerRow(w, pipeline))
+            try Self.check(pipeline, threads: threadsPerRow(w, pipeline))
             return pipeline
         }
         switch w.type {
         case .f32, .q5_K, .q6_K, .iq4_XS: break
         default: throw MatMulError.unsupportedType(w.type)
         }
-        let wanted = Self.simdgroups(w.type, inputs: w.inputs)
+        let wanted = split(w.type, inputs: w.inputs)
         var pipeline = try firstRows(w, simdgroups: wanted)
         if Self.simdgroups(wanted, mostThreads: pipeline.maxTotalThreadsPerThreadgroup) != wanted {
             pipeline = try firstRows(w, simdgroups: Self.simdgroups)
         }
-        try Self.check(pipeline, threads: Self.threadsPerRow(w, pipeline))
+        try Self.check(pipeline, threads: threadsPerRow(w, pipeline))
         return pipeline
     }
 
@@ -100,12 +109,12 @@ final class MatMulRow: MatMulKernel {
     }
 
     func encode(_ e: any MTLComputeCommandEncoder, _ w: WeightMatrix, input: any MTLBuffer, inputOffset: Int,
-                output: any MTLBuffer, outputOffset: Int, rows: Int) throws {
+                output: any MTLBuffer, outputOffset: Int, rows: Int, largeInputs: Bool) throws {
         let pipeline = try pipeline(w)
         var inputs = UInt32(w.inputs)
         if Self.newer(w.type) != nil {
             var rowBytes = UInt32(w.rowBytes)
-            let threads = Self.threadsPerRow(w, pipeline)
+            let threads = threadsPerRow(w, pipeline)
             e.setComputePipelineState(pipeline)
             e.setBuffer(w.buffer, offset: w.offset, index: 0)
             e.setBytes(&inputs, length: 4, index: 3)
@@ -118,7 +127,7 @@ final class MatMulRow: MatMulKernel {
             }
             return
         }
-        let threads = Self.threadsPerRow(w, pipeline)
+        let threads = threadsPerRow(w, pipeline)
         e.setComputePipelineState(pipeline)
         e.setBuffer(w.buffer, offset: w.offset, index: 0)
         e.setBytes(&inputs, length: 4, index: 3)

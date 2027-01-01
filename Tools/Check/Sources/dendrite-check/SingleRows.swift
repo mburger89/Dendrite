@@ -94,7 +94,9 @@ func captureSingleRows(modelPath: String, out: URL) throws {
                               targetData: Unmanaged.passUnretained(target).toOpaque(),
                               drafterData: Unmanaged.passUnretained(drafter).toOpaque())
     let guessing = shape.guessingLayer
-    let tokens = try model.tokenize(captureText)
+    // The start token, where the vocabulary wants one, is one of the 522.
+    let tokens = (model.startToken.map { [$0] } ?? []) + (try model.tokenize(captureText))
+    try requireStart(tokens, model.startToken, "the capture text")
     guard tokens.count >= 522 else { throw CheckError("the text has only \(tokens.count) tokens") }
     let scratch = out.appendingPathComponent(".row")
     defer { try? FileManager.default.removeItem(at: scratch) }
@@ -149,7 +151,7 @@ func captureSingleRows(modelPath: String, out: URL) throws {
     var built: [String: [String: RowTensor]] = [:]
     for (i, item) in cases.enumerated() {
         built[item.name] = try builders[i].finished(keepsPending: item.keepsPending,
-                                                    applying: item.name == "r5" ? built["c5"] : nil)
+                                                    applying: replayedCase(item.name, shape.architecture).flatMap { built[$0] })
         let directory = out.appendingPathComponent(item.name)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let count = item.range.count
@@ -167,9 +169,21 @@ func captureSingleRows(modelPath: String, out: URL) throws {
     }
     let c512 = try CapturedCase(out.appendingPathComponent("c512")), c5 = try CapturedCase(out.appendingPathComponent("c5"))
     for (name, earlier) in [("c512", []), ("c5", [c512]), ("c1", [c512]), ("r5", [c512, c5])] {
-        try checkState(try CapturedCase(out.appendingPathComponent(name)), after: earlier, guessingLayer: guessing)
+        let saved = try CapturedCase(out.appendingPathComponent(name))
+        if shape.architecture == .qwen35 {
+            try checkState(saved, after: earlier, guessingLayer: guessing)
+        } else {
+            try requirePlainFiles(saved, layers: plainLayers(shape))
+            try requireUnturnedNorms(saved, layers: plainLayers(shape))
+            try checkPlainState(saved, after: earlier, layers: plainLayers(shape))
+        }
         print("\(name): \(built[name]?.count ?? 0) tensors")
     }
+}
+
+/// The case whose held-back rows the capture that `name` stands for replays first: the delta net's `r5` alone.
+func replayedCase(_ name: String, _ architecture: Architecture) -> String? {
+    name == "r5" && architecture == .qwen35 ? "c5" : nil
 }
 
 /// `--rows` takes 1 or is left out, which means many. Given last, without a value, it must not read as left out.

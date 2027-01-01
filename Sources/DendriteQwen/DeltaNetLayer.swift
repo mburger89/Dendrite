@@ -100,7 +100,14 @@ public final class DeltaNetLayer {
     var matrices: [WeightMatrix] { [attnQKV, attnGate, ssmAlpha, ssmBeta, ssmOut, ffnGate, ffnUp, ffnDown] }
 
     /// A check of one confirmed token and `maxGuesses` guesses is what can be rolled back: that many rows plus one.
-    ///
+    static func maxRollback(maxGuesses: Int) -> Int { maxGuesses + 1 }
+
+    /// What a layer's own buffers take: two norms of the width and the state.
+    static func bytes(heads: HeadCounts, width: Int, maxGuesses: Int) -> Int {
+        2 * width * MemoryLayout<Float>.stride
+            + DeltaNetState.bytes(heads: heads, maxRollback: maxRollback(maxGuesses: maxGuesses))
+    }
+
     /// This makes a workspace of its own, about 240 MB. With more than one layer, make one `DeltaNetWorkspace` and
     /// use the other initialiser.
     public convenience init(gpu: GPU, file: GGUFFile, index: Int, heads: HeadCounts, maxGuesses: Int) throws {
@@ -155,7 +162,7 @@ public final class DeltaNetLayer {
         }
         state = try DeltaNetState(gpu: gpu, heads: workspace.heads,
                                   weights: DeltaNetWeights(file: file, index: index, heads: workspace.heads),
-                                  maxRollback: maxGuesses + 1)
+                                  maxRollback: Self.maxRollback(maxGuesses: maxGuesses))
     }
 
     /// Of the last step's rows, the first `accepted` stay. Without a call, all of them do.

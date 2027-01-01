@@ -8,6 +8,7 @@ nonisolated(unsafe) var flashAttentionLog: [String] = []
 /// (LlamaGeneration.contextParams, MTPDrafter): f16 KV cache, flash attention left to llama.cpp, rollback snapshots.
 final class FullModel {
     static let rollbackSnapshots: UInt32 = 4
+    /// The context unless a caller asks for another.
     static let contextLength: UInt32 = 8192
 
     let model: OpaquePointer
@@ -22,6 +23,10 @@ final class FullModel {
 
     var guessing: Bool { drafting != nil }
     var layers: Int { shape.layers }
+    /// What the context really holds, which llama.cpp may round up.
+    var contextTokens: Int { Int(llama_n_ctx(target)) }
+    /// The token the vocabulary wants in front of a text; nil where it adds none.
+    var startToken: Int32? { dendrite_check.startToken(llama_model_get_vocab(model)) }
 
     func drafter() throws -> OpaquePointer { try draftingParts().context }
 
@@ -31,7 +36,7 @@ final class FullModel {
     }
 
     /// `guessing`: nil sets it up as the file has it; true is an error for a file that has no guessing layer.
-    init(path: String, microBatch: UInt32, hostStates: Bool, guessing asked: Bool? = nil,
+    init(path: String, microBatch: UInt32, hostStates: Bool, guessing asked: Bool? = nil, contextTokens: UInt32 = FullModel.contextLength,
          rollbackSnapshots: UInt32 = FullModel.rollbackSnapshots,
          callback: ggml_backend_sched_eval_callback? = nil, targetData: UnsafeMutableRawPointer? = nil,
          drafterData: UnsafeMutableRawPointer? = nil) throws {
@@ -58,11 +63,13 @@ final class FullModel {
         model = try require(llama_model_load_from_file(path, modelParams), "could not load the model")
         vocabSize = Int(llama_vocab_n_tokens(llama_model_get_vocab(model)))
         let loaded = model
-        shape = try ModelShape { key in
+        let text = { (key: String) -> String? in
             var buffer = [CChar](repeating: 0, count: 64)
             guard llama_model_meta_val_str(loaded, key, &buffer, buffer.count) >= 0 else { return nil }
-            return Int(String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
+            return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         }
+        shape = try ModelShape(architecture: try require(text("general.architecture"), "the model has no architecture"),
+                               vocabulary: vocabSize) { text($0).flatMap(Int.init) }
         width = Int(llama_model_n_embd(model))
         guard width == shape.width, Int(llama_model_n_layer(model)) == shape.layers else {
             throw CheckError("llama.cpp loaded \(llama_model_n_layer(model)) layers of width \(width), "
@@ -70,7 +77,7 @@ final class FullModel {
         }
 
         var params = llama_context_default_params()
-        params.n_ctx = Self.contextLength
+        params.n_ctx = contextTokens
         params.type_k = GGML_TYPE_F16
         params.type_v = GGML_TYPE_F16
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO

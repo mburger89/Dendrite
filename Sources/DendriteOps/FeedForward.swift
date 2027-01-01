@@ -8,7 +8,7 @@ public final class FeedForward {
     private let add: any MTLComputePipelineState
 
     public init(gpu: GPU) throws(GPUError) {
-        let library = try KernelLibrary(gpu: gpu, sources: ["feed_forward.metal"], bundle: .module)
+        let library = try KernelLibrary(gpu: gpu, sources: ["feed_forward.metal"], bundle: OpsKernels.bundle())
         activation = try library.pipeline("silu_gate", constants: [:])
         add = try library.pipeline("add_floats", constants: [:])
     }

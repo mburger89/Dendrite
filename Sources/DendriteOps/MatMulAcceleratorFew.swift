@@ -45,10 +45,11 @@ final class MatMulAcceleratorFew: MatMulKernel {
                            library: KernelLibrary? = nil) throws -> [[Element]] {
         let pipeline = try (library ?? makeLibrary(gpu)).pipeline(kernel, constants: [:])
         try MatMulRow.check(pipeline, threads: 32)
-        // Room for twice the elements the kernel expects, so that a larger tensor shows.
+        // Room for twice the elements the kernel expects, so that a larger tensor shows. A moment's work: a model being
+        // made must not take it for one of its own buffers.
         var slots: UInt32 = 128
         let count = 32 * Int(slots)
-        let table = try gpu.buffer(bytes: count * 16)
+        let table = try gpu.scratchBuffer(bytes: count * 16)
         _ = try CommandStream(gpu: gpu).run { e in
             e.setComputePipelineState(pipeline)
             e.setBuffer(table, offset: 0, index: 0)
@@ -56,6 +57,8 @@ final class MatMulAcceleratorFew: MatMulKernel {
             e.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
         }
+        // Nothing else holds the table, and `words` alone does not keep it from being released.
+        defer { withExtendedLifetime(table) {} }
         let words = table.contents().bindMemory(to: SIMD4<UInt32>.self, capacity: count)
         // A tensor with more elements than there is room for would not be seen whole.
         guard words[0].w <= slots else { return [] }
@@ -83,7 +86,7 @@ final class MatMulAcceleratorFew: MatMulKernel {
     private static func makeLibrary(_ gpu: GPU) throws -> KernelLibrary {
         // Tensors need Metal 4. MatMul only gets here on a chip with accelerators, which has it.
         guard #available(macOS 26, *) else { throw MatMulError.needsNewerChip }
-        return try KernelLibrary(gpu: gpu, sources: ["unpack.h.metal", "matmul_accelerator_few.metal"],
+        return try KernelLibrary(gpu: gpu, sources: ["unpack.h.metal", "large_inputs.h.metal", "matmul_accelerator_few.metal"],
                                  bundle: MatMul.kernels, languageVersion: .version4_0)
     }
 
@@ -91,7 +94,20 @@ final class MatMulAcceleratorFew: MatMulKernel {
     private let library: KernelLibrary
     /// The activations as halves, in the kernel's order. Reused: the encoder runs its dispatches one after another.
     private var ordered: (any MTLBuffer)?
+    /// For large inputs: each row's power of two, of one block of 16 rows. Reused like the ordered activations.
+    private var exponents: (any MTLBuffer)?
     private var buffersMade = 0
+    /// All that was made: the model keeps a smaller buffer that a larger one has replaced, too.
+    private(set) var scratchHeldBytes = 0
+
+    private static let exponentBytes = 16 * 4
+
+    /// Room for 16 rows of activations, which the kernels take whatever the row count.
+    private static func orderedBytes(inputs: Int) -> Int { (inputs + step - 1) / step * 16 * step * 2 }
+
+    static func scratchBytes(inputs: Int, maxRows: Int, largeInputs: Bool) -> Int {
+        orderedBytes(inputs: inputs) + (largeInputs ? exponentBytes : 0)
+    }
 
     /// Throws `unexpectedLayout` on a GPU the kernel would compute wrongly on.
     init(gpu: GPU) throws {
@@ -108,13 +124,40 @@ final class MatMulAcceleratorFew: MatMulKernel {
 
     var made: Int { library.pipelineCount + buffersMade }
 
-    func prepare(_ w: WeightMatrix, maxRows: Int) throws {
-        _ = try pipelines(w)
+    func prepare(_ w: WeightMatrix, maxRows: Int, largeInputs: Bool) throws {
+        _ = try pipelines(w, largeInputs: false)
         _ = try buffer(w)
+        if largeInputs {
+            _ = try pipelines(w, largeInputs: true)
+            _ = try largePipelines()
+            _ = try exponentBuffer()
+        }
     }
 
-    private func pipelines(_ w: WeightMatrix) throws -> (order: any MTLComputePipelineState,
-                                                         multiply: any MTLComputePipelineState) {
+    /// The threads that look through one row, or scale its results back.
+    private static let rowThreads = 256
+
+    /// What large inputs take before the ordering and after the multiply.
+    private func largePipelines() throws -> (exponents: any MTLComputePipelineState,
+                                             back: any MTLComputePipelineState) {
+        let exponents = try library.pipeline("matmul_few_exponents", constants: [:])
+        try MatMulRow.check(exponents, threads: Self.rowThreads)
+        let back = try library.pipeline("matmul_few_scale_back", constants: [:])
+        try MatMulRow.check(back, threads: Self.rowThreads)
+        return (exponents, back)
+    }
+
+    private func exponentBuffer() throws -> any MTLBuffer {
+        if let exponents { return exponents }
+        let made = try gpu.buffer(bytes: Self.exponentBytes)
+        scratchHeldBytes += made.length
+        exponents = made
+        buffersMade += 1
+        return made
+    }
+
+    private func pipelines(_ w: WeightMatrix, largeInputs: Bool) throws -> (order: any MTLComputePipelineState,
+                                                                            multiply: any MTLComputePipelineState) {
         let format: String
         switch w.type {
         case .iq4_XS: format = "iq4"
@@ -126,44 +169,59 @@ final class MatMulAcceleratorFew: MatMulKernel {
         case .f32: format = "f32"
         default: throw MatMulError.unsupportedType(w.type)
         }
-        let order = try library.pipeline("matmul_few_order_\(format)", constants: [:])
+        let ordering = largeInputs ? "matmul_few_order_large" : "matmul_few_order"
+        let order = try library.pipeline("\(ordering)_\(format)", constants: [:])
         try MatMulRow.check(order, threads: Self.step / 4)
         let multiply = try library.pipeline("matmul_few_\(format)", constants: [:])
         try MatMulRow.check(multiply, threads: Self.simdgroups * 32)
         return (order, multiply)
     }
 
-    /// Room for 16 rows of activations, which the kernels take whatever the row count.
     private func buffer(_ w: WeightMatrix) throws -> any MTLBuffer {
-        let bytes = (w.inputs + Self.step - 1) / Self.step * 16 * Self.step * 2
+        let bytes = Self.orderedBytes(inputs: w.inputs)
         if let ordered, ordered.length >= bytes { return ordered }
         let made = try gpu.buffer(bytes: bytes)
+        scratchHeldBytes += made.length
         ordered = made
         buffersMade += 1
         return made
     }
 
     func encode(_ e: any MTLComputeCommandEncoder, _ w: WeightMatrix, input: any MTLBuffer, inputOffset: Int,
-                output: any MTLBuffer, outputOffset: Int, rows: Int) throws {
+                output: any MTLBuffer, outputOffset: Int, rows: Int, largeInputs: Bool) throws {
         // More rows than a tile holds are done 16 at a time. That is not what this path is for, but it keeps it usable.
         for first in stride(from: 0, to: rows, by: 16) {
             try encodeBlock(e, w, input: input, inputOffset: inputOffset + first * w.inputs * 4,
-                            output: output, outputOffset: outputOffset + first * w.outputs * 4, rows: min(16, rows - first))
+                            output: output, outputOffset: outputOffset + first * w.outputs * 4, rows: min(16, rows - first),
+                            largeInputs: largeInputs)
         }
     }
 
     private func encodeBlock(_ e: any MTLComputeCommandEncoder, _ w: WeightMatrix, input: any MTLBuffer,
-                             inputOffset: Int, output: any MTLBuffer, outputOffset: Int, rows: Int) throws {
+                             inputOffset: Int, output: any MTLBuffer, outputOffset: Int, rows: Int,
+                             largeInputs: Bool) throws {
         // The kernels always take 16 rows of activations; see the note on rounding in the Metal file.
         let block = 16
-        let (order, multiply) = try pipelines(w)
+        let (order, multiply) = try pipelines(w, largeInputs: largeInputs)
+        let large = try largeInputs ? (pipelines: largePipelines(), exponents: exponentBuffer()) : nil
         let ordered = try buffer(w)
         let chunks = (w.inputs + Self.step - 1) / Self.step
         var arguments = (UInt32(w.inputs), UInt32(w.outputs), UInt32(rows), UInt32(w.rowBytes))
 
-        // On a concurrent encoder: an earlier multiply may still be reading the ordered activations, which are reused.
+        let perRow = MTLSize(width: Self.rowThreads, height: 1, depth: 1)
+        // On a concurrent encoder: an earlier multiply may still be reading the ordered activations, which are reused,
+        // as are the rows' powers of two of large inputs.
         e.orderAfterEarlierDispatches()
+        if let large {
+            e.setComputePipelineState(large.pipelines.exponents)
+            e.setBuffer(input, offset: inputOffset, index: 0)
+            e.setBuffer(large.exponents, offset: 0, index: 1)
+            e.setBytes(&arguments, length: MemoryLayout.size(ofValue: arguments), index: 2)
+            e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: perRow)
+            e.orderAfterEarlierDispatches()
+        }
         e.setComputePipelineState(order)
+        if let large { e.setBuffer(large.exponents, offset: 0, index: 3) }
         e.setBuffer(input, offset: inputOffset, index: 0)
         e.setBuffer(ordered, offset: 0, index: 1)
         e.setBytes(&arguments, length: MemoryLayout.size(ofValue: arguments), index: 2)
@@ -179,5 +237,13 @@ final class MatMulAcceleratorFew: MatMulKernel {
         e.setThreadgroupMemoryLength(Self.simdgroups * block * Self.tile * 4, index: 0)
         e.dispatchThreadgroups(MTLSize(width: (w.outputs + Self.tile - 1) / Self.tile, height: 1, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: Self.simdgroups * 32, height: 1, depth: 1))
+        if let large {
+            e.orderAfterEarlierDispatches()
+            e.setComputePipelineState(large.pipelines.back)
+            e.setBuffer(output, offset: outputOffset, index: 0)
+            e.setBuffer(large.exponents, offset: 0, index: 1)
+            e.setBytes(&arguments, length: MemoryLayout.size(ofValue: arguments), index: 2)
+            e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: perRow)
+        }
     }
 }

@@ -135,11 +135,14 @@ private let cases = ["c512", "c1", "c5", "r5"]
         }
         let configuration = try QwenConfiguration(file: file)
         let heads = configuration.heads
+        let shape = heads.attention
         let count = heads.query, gatedWidth = count * 256
         let norm = try RMSNorm(gpu: gpu), feed = try FeedForward(gpu: gpu)
-        let prepare = try QueryKeyPrepare(gpu: gpu, heads: heads, maxTokens: depth + rows)
-        let attention = try Attention(gpu: gpu, heads: heads, maxRows: rows)
-        let cache = try KVCache(gpu: gpu, maxTokens: depth + rows)
+        let positions = try PositionTable(gpu: gpu, shape: shape, base: configuration.rotaryBase,
+                                          arithmetic: .llamaSteps, maxTokens: depth + rows)
+        let prepare = try QueryKeyPrepare(gpu: gpu, shape: shape, positions: positions)
+        let attention = try Attention(gpu: gpu, shape: shape, maxRows: rows)
+        let cache = try KVCache(gpu: gpu, shape: shape, maxTokens: depth + rows)
         let stream = try CommandStream(gpu: gpu)
         let width = configuration.width, ff = configuration.feedForwardWidth, epsilon = configuration.epsilon
         func output(_ count: Int) throws -> any MTLBuffer { try gpu.buffer(bytes: count * 4) }
@@ -164,7 +167,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         expectClose(read(last, rows * width), try captured("output"), "op \(layer) \(name) output")
 
         // Query norm and rotary. The key's input before its norm is not captured; the whole layer covers it.
-        let qg = try buffer("qg"), queries = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, heads: heads))
+        let qg = try buffer("qg"), queries = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, shape: shape))
         let zeros = try output(rows * 1024)
         let qWeight = try weight("attn_q_norm"), kWeight = try weight("attn_k_norm")
         _ = try stream.run { e in
@@ -204,7 +207,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         // cases of 1 and 5 rows are on the float path already.
         #expect(attention.usesAccelerators(rows: rows) == (gpu.hasAccelerators && rows >= 6))
         if attention.usesAccelerators(rows: rows) {
-            let floats = try Attention(gpu: gpu, heads: heads, maxRows: rows,
+            let floats = try Attention(gpu: gpu, shape: shape, maxRows: rows,
                                        tuning: AttentionTuning(acceleratorFromRows: .max))
             #expect(!floats.usesAccelerators(rows: rows))
             let inFloat = try output(rows * gatedWidth)
@@ -285,7 +288,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         for (isKey, key) in [(true, "k"), (false, "v")] {
             var ours: [Float] = []
             for row in 0..<rows {
-                for head in 0..<KVCache.kvHeads {
+                for head in 0..<layer.cache.shape.kvHeads {
                     ours += isKey ? layer.cache.keys(head: head, position: depth + row)
                         : layer.cache.values(head: head, position: depth + row)
                 }
@@ -315,7 +318,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         let guessing = try GuessingLayer(gpu: gpu, file: file, workspace: attention, configuration: configuration)
         let layer = guessing.layer
         let embedding = try Embedding(gpu: gpu, file: file, width: width, maxRows: rows)
-        let table = try OutputTable(gpu: gpu, file: file, workspace: shared, configuration: configuration, rows: 1)
+        let table = try OutputTable(gpu: gpu, file: file, workspace: shared.base, shape: configuration.outputShape, rows: 1)
         let stream = try CommandStream(gpu: gpu)
         if depth > 0 {
             store(try capture.floats("\(index).state_k"), in: layer.cache.keyBuffer, capacity: layer.cache.capacity)
@@ -335,7 +338,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         }
         let x = try gpu.buffer(bytes: rows * width * 4)
         _ = try stream.run { e in
-            embedding.encode(e, tokens: tokens, output: x)
+            try embedding.encode(e, tokens: tokens, output: x)
         }
         try expectRows(read(x, rows * width), "tok_embd", columns: width, within: 1e-6)
         _ = try stream.run { e in
@@ -350,7 +353,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         for (isKey, key) in [(true, "k"), (false, "v")] {
             var ours: [Float] = []
             for row in 0..<rows {
-                for head in 0..<KVCache.kvHeads {
+                for head in 0..<layer.cache.shape.kvHeads {
                     ours += isKey ? layer.cache.keys(head: head, position: depth + row)
                         : layer.cache.values(head: head, position: depth + row)
                 }
@@ -409,7 +412,7 @@ private let cases = ["c512", "c1", "c5", "r5"]
         // The first row once more, the way a draft runs it.
         layer.rewind(to: depth)
         _ = try stream.run { e in
-            embedding.encode(e, tokens: [tokens[0]], output: x)
+            try embedding.encode(e, tokens: [tokens[0]], output: x)
             try guessing.encodeGuess(e, x: x, position: depth, first: true, table: table)
         }
         #expect(table.topTokens(count: 1) == [Int32(top[0])], "\(name): the guess")

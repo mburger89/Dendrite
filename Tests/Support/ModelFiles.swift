@@ -10,6 +10,11 @@ public enum ModelFile: Int, CaseIterable, Sendable {
     case q8Of9B = 9_527_502_048
     /// The 9B Q8_0 with its guessing layer.
     case q8Of9BGuessing = 10_739_611_872
+    /// The four files of the plain layer: Devstral Small 2 24B, Llama 3.1 8B, Qwen3 8B and Qwen2.5 Coder 7B, all Q4_K_M.
+    case q4OfDevstral = 14_334_446_752
+    case q4OfLlama8B = 4_920_739_232
+    case q4OfQwen3Of8B = 5_027_783_488
+    case q4OfCoder7B = 4_683_074_048
 
     public init?(path: String) {
         let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
@@ -62,7 +67,7 @@ public struct Limits: Sendable {
 
     public init(_ file: ModelFile?) {
         switch file {
-        case .iq4Of27B, nil:
+        case .iq4Of27B, nil, .q4OfDevstral, .q4OfLlama8B, .q4OfQwen3Of8B, .q4OfCoder7B:
             break
         case .q4Of4B:
             // 2.56e-5 at worst: llama.cpp rounds the query to half before attention and we keep float. With the query

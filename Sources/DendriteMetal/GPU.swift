@@ -40,6 +40,20 @@ public final class GPU {
     /// ordinary cores, so compiling a tensor kernel proves nothing about the hardware.
     public let hasAccelerators: Bool
 
+    /// Every kernel file compiled with this object, by name. The self-test is held to all of them.
+    package private(set) var kernelFiles: Set<String> = []
+
+    func noteCompiled(_ files: [String]) {
+        kernelFiles.formUnion(files)
+    }
+
+    /// Nil unless a test asks: weak references to the residency sets made for this GPU and to all that was put on them.
+    package var residents: [Resident]?
+
+    /// Nil unless a test asks: told of each buffer that can be noted for a residency set. What it throws is thrown in
+    /// place of the buffer, so that a model can be made to fail half way.
+    package var onBuffer: ((any MTLBuffer) throws(GPUError) -> Void)?
+
     /// The buffers made since `startCollecting`.
     private var collected: [any MTLBuffer]?
 
@@ -70,7 +84,7 @@ public final class GPU {
         guard bytes > 0, let buffer = device.makeBuffer(length: bytes, options: .storageModeShared) else {
             throw .allocationFailed(bytes: bytes)
         }
-        collected?.append(buffer)
+        try note(buffer)
         return buffer
     }
 
@@ -92,7 +106,7 @@ public final class GPU {
               let buffer = device.makeBuffer(bytes: start, length: bytes.count, options: .storageModeShared) else {
             throw .allocationFailed(bytes: bytes.count)
         }
-        collected?.append(buffer)
+        try note(buffer)
         return buffer
     }
 
@@ -110,7 +124,12 @@ public final class GPU {
                                              options: .storageModeShared, deallocator: nil) else {
             throw .allocationFailed(bytes: memory.count)
         }
-        collected?.append(buffer)
+        try note(buffer)
         return buffer
+    }
+
+    private func note(_ buffer: any MTLBuffer) throws(GPUError) {
+        try onBuffer?(buffer)
+        collected?.append(buffer)
     }
 }

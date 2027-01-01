@@ -11,11 +11,11 @@ private func header(width: Int, heads: Int, values: Int, blocks: Int, guessing: 
 }
 
 private func small(guessing: Int? = 1) throws -> ModelShape {
-    try ModelShape(header(width: 4096, heads: 16, values: 32, blocks: guessing == nil ? 32 : 33, guessing: guessing, fileType: 7))
+    try ModelShape(architecture: "qwen35", vocabulary: 248_320, header(width: 4096, heads: 16, values: 32, blocks: guessing == nil ? 32 : 33, guessing: guessing, fileType: 7))
 }
 
 private func large() throws -> ModelShape {
-    try ModelShape(header(width: 5120, heads: 24, values: 48, blocks: 65, guessing: 1, fileType: 30))
+    try ModelShape(architecture: "qwen35", vocabulary: 248_320, header(width: 5120, heads: 24, values: 48, blocks: 65, guessing: 1, fileType: 30))
 }
 
 @Suite struct ShapeTests {
@@ -31,7 +31,7 @@ private func large() throws -> ModelShape {
     }
 
     @Test func aMissingSizeIsNamed() {
-        #expect { try ModelShape { _ in nil } } throws: { "\($0)".contains("qwen35.embedding_length") }
+        #expect { try ModelShape(architecture: "qwen35", vocabulary: 0) { _ in nil } } throws: { "\($0)".contains("qwen35.embedding_length") }
     }
 
     @Test func guessingIsAsTheFileHasItAndCannotBeAskedOfAFileWithout() throws {
@@ -45,7 +45,7 @@ private func large() throws -> ModelShape {
 
     @Test func theFiveFilesHaveTheirShortNames() throws {
         func name(_ width: Int, _ guessing: Bool, _ fileType: Int) throws -> String {
-            try ModelShape(header(width: width, heads: 16, values: 32, blocks: 33, guessing: guessing ? 1 : nil,
+            try ModelShape(architecture: "qwen35", vocabulary: 248_320, header(width: width, heads: 16, values: 32, blocks: 33, guessing: guessing ? 1 : nil,
                                   fileType: fileType)).shortName
         }
         #expect(try name(5120, true, 30) == "27b-iq4")
@@ -80,6 +80,7 @@ private func large() throws -> ModelShape {
     }
 
     @Test func aFolderWithoutTextsTakesThoseOfTheFolderReference() throws {
+        let shape = try small()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("dendrite-check-test-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         for folder in ["reference", "reference-9b-q8"] {
@@ -87,8 +88,8 @@ private func large() throws -> ModelShape {
         }
         try "a".write(to: root.appendingPathComponent("reference/tokens.json"), atomically: true, encoding: .utf8)
         let other = root.appendingPathComponent("reference-9b-q8")
-        #expect(fixtureInput("tokens.json", in: other).path.hasSuffix("/reference/tokens.json"))
+        #expect(try fixtureInput("tokens.json", in: other, for: shape).path.hasSuffix("/reference/tokens.json"))
         try "b".write(to: other.appendingPathComponent("tokens.json"), atomically: true, encoding: .utf8)
-        #expect(fixtureInput("tokens.json", in: other).path.hasSuffix("/reference-9b-q8/tokens.json"))
+        #expect(try fixtureInput("tokens.json", in: other, for: shape).path.hasSuffix("/reference-9b-q8/tokens.json"))
     }
 }

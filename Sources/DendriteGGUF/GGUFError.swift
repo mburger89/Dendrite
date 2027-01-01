@@ -1,6 +1,8 @@
 /// Why a file could not be read. A damaged or hostile file always ends in one of these.
 public enum GGUFError: Error, Equatable, Sendable, CustomStringConvertible {
     case cannotOpen(String)
+    /// Opened, but its bytes could not be read.
+    case cannotRead(String)
     case badMagic
     case unsupportedVersion(UInt32)
     /// The file ends, or claims to hold more than it can, before the list of tensors is complete.
@@ -25,6 +27,7 @@ public enum GGUFError: Error, Equatable, Sendable, CustomStringConvertible {
     public var description: String {
         switch self {
         case .cannotOpen(let why): "cannot open the file: \(why)"
+        case .cannotRead(let why): "cannot read the file: \(why)"
         case .badMagic: "not a GGUF file"
         case .unsupportedVersion(let version): "GGUF version \(version) is not supported (2 and 3 are, little-endian)"
         case .truncatedHeader: "the file ends inside its header"

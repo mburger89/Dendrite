@@ -312,3 +312,144 @@ private func replacing(_ text: TextCase, _ positions: [Int], with new: PositionR
         #expect(partialRun(steps: [512, 8, 1], texts: ["data"]) != nil)
     }
 }
+
+/// For the files whose kernels are not those of the plan's first model: the exact reading decides alone, and the long
+/// text's later positions are judged on their own.
+@Suite struct ComparePlainModelTests {
+    private let seven = list((7, 20), (3, 10)), three = list((3, 20), (7, 10))
+
+    /// 100 positions on which ours agrees with the single reading and the batched one differs at 5.
+    private func splitText() -> TextCase {
+        let same = agreeing("code", positions: 100)
+        var batched = same.batched.top
+        for position in 0..<5 { batched[position] = three }
+        return TextCase(name: "code", ours: same.ours,
+                        batched: ReferenceReading(top: batched, logProbabilities: same.batched.logProbabilities),
+                        single: same.single)
+    }
+
+    @Test func theArchitectureSaysWhichReadingDecides() {
+        #expect(Deciding(architecture: "qwen35") == Deciding(texts: [0, 1], greedy: [0, 1]))
+        for architecture in ["llama", "mistral3", "qwen2", "qwen3"] {
+            #expect(Deciding(architecture: architecture) == Deciding(texts: [1], greedy: [0]))
+        }
+    }
+
+    @Test func theBatchedReadingIsOnlyReportedWhereTheSingleOneDecides() throws {
+        #expect(try judgeStep([splitText()]).failures.count == 1)  // 95 % equal against the batched one.
+        let judged = try judgeStep([splitText()], deciding: [1])
+        #expect(judged.failures.isEmpty)
+        #expect(judged.equalShares == [0.95, 1])
+        #expect(judged.differences.count == 5)
+        #expect(judged.differences.allSatisfy { $0.accepted })
+    }
+
+    @Test func aPickOfTheBatchedReadingAloneIsNotAccepted() throws {
+        // Ours is the batched reading's pick, far from the single one's.
+        let ours = row(three, also: seven)
+        let difference = try #require(try pickDifference("code", 0, ours, [three, seven], deciding: [1]))
+        #expect(!difference.accepted)
+        #expect(try #require(try pickDifference("code", 0, ours, [three, seven])).accepted)
+    }
+
+    @Test func aGreedyTextIsDecidedByWhatLlamaCppWrote() throws {
+        let reference = GreedyReference(written: [7, 7], top: [seven, seven], replayedTop: [seven, three])
+        let rows = [row(seven), row(three, also: seven)]
+        #expect(try judgeGreedy("story", rows, reference).failures.isEmpty)
+        #expect(try judgeGreedy("story", rows, reference, deciding: [0]).failures.count == 1)
+        #expect(try judgeFree("story", rows, reference, endOfText: [3], deciding: [0]).first?.accepted == false)
+    }
+
+    @Test func theLongTextsReadingsStartWhereTheyAreJudged() throws {
+        let plain = try longReadings(count: 9000, judgeFrom: nil, firstStep: nil)
+        #expect(plain == [LongReading(step: 512, firstStep: nil, from: 0), LongReading(step: 8, firstStep: nil, from: 0),
+                          LongReading(step: 1, firstStep: nil, from: 8800)])
+        let asked = try longReadings(count: 9000, judgeFrom: 8192, firstStep: 256)
+        #expect(asked.last == LongReading(step: 512, firstStep: 256, from: 0))
+        #expect(asked[2] == LongReading(step: 1, firstStep: nil, from: 8192))
+        // After a first step of 256, one step of 512 covers the positions on both sides of 8,192.
+        let ranges = stepRanges(count: 9000, from: 0, step: 512, firstStep: 256)
+        #expect(ranges.first == 0..<256)
+        #expect(ranges.contains(7936..<8448))
+        #expect(ranges.last?.upperBound == 9000)
+        #expect(stepRanges(count: 10, from: 4, step: 4, firstStep: nil) == [4..<8, 8..<10])
+        for bad in [(0, nil), (9000, nil), (nil, 0), (nil, 513)] as [(Int?, Int?)] {
+            #expect(throws: (any Error).self) { try longReadings(count: 9000, judgeFrom: bad.0, firstStep: bad.1) }
+        }
+    }
+
+    @Test func theLaterPositionsAreJudgedByThemselves() throws {
+        // Two wrong picks among 1,000 positions pass; among the last 100 they do not.
+        let text = replacing(agreeing("long", positions: 1000), [950, 951], with: row(list((3, 20.001), (7, 20)), also: seven))
+        #expect(try judgeStep([text], deciding: [1]).equalShares == [0.998, 0.998])
+        let later = text.from(900)
+        #expect(later.ours.rows.count == 100)
+        #expect(later.ours.logProbabilities.count == 99)
+        #expect(try judgeStep([later], deciding: [1]).equalShares == [0.98, 0.98])
+        #expect(!(try judgeStep([later], deciding: [1]).failures.isEmpty))
+    }
+
+    @Test func theLongTextsOptionsAreOnlyForIt() {
+        for option in ["--judge-from", "--first-step"] {
+            #expect { try Compare.run([option, "1", "--dir", "/nonexistent", "--model", "/nonexistent"]) } throws: {
+                "\($0)".contains("--long")
+            }
+        }
+    }
+
+    @Test func aStartTokenIsThereExactlyOnceWhereTheVocabularyWantsOne() throws {
+        try requireStart([1, 5, 6], 1, of: "code")
+        try requireStart([5, 6], nil, of: "code")
+        for bad in [[5, 6], [1, 1, 5], [1, 5, 1], []] as [[Int32]] {
+            #expect(throws: (any Error).self) { try requireStart(bad, 1, of: "code") }
+        }
+    }
+
+    @Test func theFolderReferenceIsNotTakenForAnotherArchitectureOrVocabulary() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "dendrite-input-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let own = root.appending(path: "reference-x")
+        try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+        try requireOwnInputs(["tokens.json"], in: own, architecture: "qwen35", vocabulary: 248_320)
+        for (architecture, vocabulary) in [("llama", 248_320), ("qwen3", 151_936), ("qwen35", 151_936)] {
+            #expect { try requireOwnInputs(["tokens.json"], in: own, architecture: architecture, vocabulary: vocabulary) }
+                throws: { "\($0)".contains("tokens.json") }
+        }
+        try Data().write(to: own.appending(path: "tokens.json"))
+        try requireOwnInputs(["tokens.json"], in: own, architecture: "llama", vocabulary: 128_256)
+    }
+
+    /// Devstral's prompts are 583 to 596 tokens long, longer than one step.
+    @Test func aPromptLongerThanAStepIsReadInStepsAndTheContextHoldsIt() throws {
+        let prompt = [Int32](0..<596)
+        var steps: [(ids: [Int32], last: Bool)] = []
+        let answer = try readPrompt(prompt, maxRows: 512) { ids, last in
+            steps.append((ids, last))
+            return ids.count
+        }
+        #expect(steps.map(\.ids.count) == [512, 84])
+        #expect(steps.flatMap(\.ids) == prompt)
+        #expect(steps.map(\.last) == [false, true])
+        #expect(answer == 84)
+        #expect(compareContext(prompts: [583, 596], texts: [500, 500]) == 896)
+        // What fits in the context there was before keeps it.
+        #expect(compareContext(prompts: [40, 290], texts: [500]) == 600)
+    }
+
+    @Test func judgingCannotStartSoLateThatTooFewPositionsAreRead() throws {
+        #expect(try longReadings(count: 9000, judgeFrom: 8800, firstStep: nil)[2].from == 8800)
+        for late in [8801, 8999] {
+            #expect { try longReadings(count: 9000, judgeFrom: late, firstStep: nil) } throws: { "\($0)".contains("8800") }
+        }
+    }
+
+    @Test func aPlainFilesDecidingReadingMustBeOfOneTokenAtATime() throws {
+        try requireOneTokenReading(1, in: "code.1.json", architecture: "llama")
+        for wrong: Int? in [512, nil] {
+            #expect { try requireOneTokenReading(wrong, in: "code.1.json", architecture: "llama") } throws: {
+                "\($0)".contains("code.1.json")
+            }
+        }
+        try requireOneTokenReading(nil, in: "code.1.json", architecture: "qwen35")
+    }
+}

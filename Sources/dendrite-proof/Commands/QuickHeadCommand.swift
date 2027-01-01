@@ -32,12 +32,13 @@ enum QuickHeadCommand: ProofCommand {
         guard let path = try option("model", in: arguments) ?? ProcessInfo.processInfo.environment["DENDRITE_MODEL"] else {
             throw ProofFailure("no model: give --model or set DENDRITE_MODEL")
         }
+        let file = try GGUFFile(url: URL(fileURLWithPath: path))
+        try requireQwen35(file, for: name)
         guard let folder = try option("states", in: arguments) else { throw ProofFailure("give --states DIR") }
         let directory = URL(fileURLWithPath: folder)
         let rows = try JSONDecoder().decode([Row].self, from: Data(contentsOf: directory.appendingPathComponent("rows.json")))
         let states = try Data(contentsOf: directory.appendingPathComponent("states.f32"), options: .alwaysMapped)
         guard states.count == rows.count * width * 4 else { throw ProofFailure("states.f32 does not match rows.json") }
-        let file = try GGUFFile(url: URL(fileURLWithPath: path))
         let gpu = try GPU()
         let weights = try WeightMatrix(gpu: gpu, file: file, name: "output.weight")
         // The saved states are read as rows of the 27B's width: a narrower table would give figures that mean nothing.

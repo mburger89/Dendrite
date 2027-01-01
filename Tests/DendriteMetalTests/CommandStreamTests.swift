@@ -64,16 +64,16 @@ private func run(_ pipeline: any MTLComputePipelineState, on values: [Float], gp
     let library = try KernelLibrary(gpu: gpu, text: doubling)
     #expect(throws: GPUError.self) { try library.pipeline("nothing", constants: [:]) }
     #expect(throws: GPUError.self) {
-        try KernelLibrary(gpu: gpu, sources: ["nothing.metal"], bundle: KernelLibrary.metalKernels)
+        try KernelLibrary(gpu: gpu, sources: ["nothing.metal"], bundle: KernelLibrary.metalKernels())
     }
 }
 
 @Test func sourcesAreJoinedInOrderFromABundle() throws {
     // The same file twice defines every name twice, so it only fails if both were joined.
     let gpu = try GPU()
-    _ = try KernelLibrary(gpu: gpu, sources: ["probe.metal"], bundle: KernelLibrary.metalKernels)
+    _ = try KernelLibrary(gpu: gpu, sources: ["probe.metal"], bundle: KernelLibrary.metalKernels())
     let error = #expect(throws: GPUError.self) {
-        try KernelLibrary(gpu: gpu, sources: ["probe.metal", "probe.metal"], bundle: KernelLibrary.metalKernels)
+        try KernelLibrary(gpu: gpu, sources: ["probe.metal", "probe.metal"], bundle: KernelLibrary.metalKernels())
     }
     #expect(String(describing: error).contains("redefinition"))
 }

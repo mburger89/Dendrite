@@ -36,8 +36,9 @@ enum GuessTime: ProofCommand {
             throw ProofFailure("--turns takes 1 to 10")
         }
         let heads = try heads(arguments)
-        let gpu = try GPU()
         let file = try GGUFFile(url: URL(filePath: path))
+        try requireQwen35(file, for: name)
+        let gpu = try GPU()
         /// Milliseconds by what was measured, in the order first seen.
         var samples: [(name: String, values: [Double])] = []
         func record(_ name: String, _ seconds: Double) {

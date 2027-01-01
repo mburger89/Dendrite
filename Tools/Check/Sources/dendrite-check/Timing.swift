@@ -108,7 +108,7 @@ final class Piece {
         let replayed = replay ?? (name == "deltanet" && (2...DeltaCache.slots).contains(rows) ? rows : 0)
         self.replay = replayed
         input = name == "deltanet" && captures != nil ? "captured" : "noise"
-        let shape = try ModelShape(file.optionalUint)
+        let shape = try ModelShape(file: file)
         let width = shape.width
         let weightStore = try Store(maxTensors: 65536), cacheStore = try Store()
         var stores = [weightStore, cacheStore]

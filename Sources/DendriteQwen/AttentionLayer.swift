@@ -34,11 +34,9 @@ public final class AttentionWorkspace {
         case ffnOut = "ffn_out"
     }
 
-    static let headWidth = 256
-    static let keyWidth = KVCache.kvHeads * KVCache.headWidth
-
     let shared: LayerWorkspace
     public var heads: HeadCounts { shared.heads }
+    var shape: AttentionShape { shared.heads.attention }
     public var width: Int { shared.width }
     public var feedForwardWidth: Int { shared.feedForwardWidth }
     public var maxRows: Int { shared.maxRows }
@@ -49,23 +47,31 @@ public final class AttentionWorkspace {
     var kRaw: any MTLBuffer { shared.smallFirst }
     var vRaw: any MTLBuffer { shared.smallSecond }
 
+    /// What the workspace's buffers take, the shared ones aside.
+    static func bytes(heads: HeadCounts, maxTokens: Int, maxRows: Int) -> Int {
+        PositionTable.bytes(shape: heads.attention, maxTokens: maxTokens, scalesQueries: false)
+            + Attention.bytes(shape: heads.attention, maxRows: maxRows)
+    }
+
     public convenience init(gpu: GPU, heads: HeadCounts, width: Int = 5120, feedForwardWidth: Int = 17408,
                             maxTokens: Int,
                             maxRows: Int = 512, rotaryBase: Float = 1e7,
-                            tuning: AttentionTuning = AttentionTuning()) throws {
+                            tuning: AttentionTuning? = nil) throws {
         try self.init(shared: LayerWorkspace(gpu: gpu, heads: heads, width: width, feedForwardWidth: feedForwardWidth,
                                              maxRows: maxRows),
                       maxTokens: maxTokens, rotaryBase: rotaryBase, tuning: tuning)
     }
 
     public init(shared: LayerWorkspace, maxTokens: Int, rotaryBase: Float = 1e7,
-                tuning: AttentionTuning = AttentionTuning()) throws {
+                tuning: AttentionTuning? = nil) throws {
         self.shared = shared
         self.maxTokens = maxTokens
         self.rotaryBase = rotaryBase
-        prepare = try QueryKeyPrepare(gpu: shared.gpu, heads: shared.heads, maxTokens: maxTokens,
-                                      rotaryBase: rotaryBase)
-        attention = try Attention(gpu: shared.gpu, heads: shared.heads, maxRows: shared.maxRows, tuning: tuning)
+        let shape = shared.heads.attention
+        let positions = try PositionTable(gpu: shared.gpu, shape: shape, base: rotaryBase,
+                                          arithmetic: .llamaSteps, maxTokens: maxTokens)
+        prepare = try QueryKeyPrepare(gpu: shared.gpu, shape: shape, positions: positions)
+        attention = try Attention(gpu: shared.gpu, shape: shape, maxRows: shared.maxRows, tuning: tuning)
     }
 
     /// The path the layers' multiplies take for a step of so many rows, when none is forced.
@@ -76,8 +82,8 @@ public final class AttentionWorkspace {
     /// How many values a row of this step has.
     public func columns(_ step: Step) -> Int {
         switch step {
-        case .qg: heads.query * Self.headWidth * 2
-        case .q, .gated: heads.query * Self.headWidth
+        case .qg: heads.query * shape.headWidth * 2
+        case .q, .gated: heads.query * shape.headWidth
         case .attnNorm, .attnOut, .attnResidual, .postNorm, .ffnOut: width
         case .ffnGate, .ffnUp, .ffnSwiglu: feedForwardWidth
         }
@@ -128,11 +134,16 @@ public final class AttentionLayer {
     /// Everything this layer multiplies with, for `MatMul.prepare`.
     var matrices: [WeightMatrix] { [attnQ, attnK, attnV, attnOutput, ffnGateW, ffnUpW, ffnDownW] }
 
+    /// What a layer's own buffers take: two norms of the width, two of a head, and the cache.
+    static func bytes(shape: AttentionShape, width: Int, maxTokens: Int) -> Int {
+        2 * (width + shape.headWidth) * MemoryLayout<Float>.stride + KVCache.bytes(shape: shape, maxTokens: maxTokens)
+    }
+
     /// This makes a workspace of its own, about 200 MB at 512 rows. With more than one layer, make one
     /// `AttentionWorkspace` and use the other initialiser.
     public convenience init(gpu: GPU, file: GGUFFile, index: Int, heads: HeadCounts, maxTokens: Int,
                             maxRows: Int = 512,
-                            tuning: AttentionTuning = AttentionTuning()) throws {
+                            tuning: AttentionTuning? = nil) throws {
         let norm = try file.tensor("blk.\(index).attn_norm.weight")
         let gate = try file.tensor("blk.\(index).ffn_gate.weight")
         guard norm.shape.count == 1, gate.shape.count == 2 else {
@@ -156,8 +167,8 @@ public final class AttentionLayer {
         let gpu = workspace.shared.gpu
         let prefix = "blk.\(index)."
         let width = workspace.width, ff = workspace.feedForwardWidth
-        let heads = workspace.heads.query, headWidth = AttentionWorkspace.headWidth
-        let keyWidth = AttentionWorkspace.keyWidth
+        let heads = workspace.heads.query, headWidth = workspace.shape.headWidth
+        let keyWidth = workspace.shape.kvHeads * headWidth
 
         func vector(_ name: String, _ length: Int) throws -> any MTLBuffer {
             let info = try file.tensor(prefix + name)
@@ -193,7 +204,7 @@ public final class AttentionLayer {
         } else {
             1e-6
         }
-        cache = try KVCache(gpu: gpu, maxTokens: workspace.maxTokens)
+        cache = try KVCache(gpu: gpu, shape: workspace.shape, maxTokens: workspace.maxTokens)
     }
 
     /// The workspace's buffer of one step and how many values a row of it has. It holds this layer's values only

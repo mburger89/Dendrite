@@ -7,6 +7,9 @@ import llama
 /// llama.cpp's side of the comparison of whole replies with guessing: its two contexts behind the protocol of our own
 /// writing loop, so that the planner, the limits, the following and the timing are the very same code.
 ///
+/// With `copying` the context has no guessing layer, for any of the files, and scores as many rows as a round drafts;
+/// `copies` then does the drafting.
+///
 /// The model's context is that of `speed`, and the MTP layer is driven as Bismuth's `MTPDrafter` drives it: the hidden
 /// states stay on the device, following a round's tokens is only queued until its last state is asked back, and nothing
 /// is synchronized that need not be.
@@ -18,10 +21,13 @@ final class LlamaGuessingModel: SteppedModel {
         /// The batch index of each scored row.
         let rows: [Int]
         let vocabulary: Int
+        let onPick: ((Int32, UnsafeBufferPointer<Float>) -> Void)?
 
         func ownPick(row: Int) throws -> Int32? {
             _ = try require(llama_get_logits_ith(context, Int32(rows[row])), "no logits for row \(row)")
-            return llama_sampler_sample(sampler, context, Int32(rows[row]))
+            let token = llama_sampler_sample(sampler, context, Int32(rows[row]))
+            onPick?(token, scores(row: row))
+            return token
         }
 
         func scores(row: Int) -> UnsafeBufferPointer<Float> {
@@ -47,10 +53,21 @@ final class LlamaGuessingModel: SteppedModel {
     /// The last step's tokens and where they begin, until the guessing layer has followed those that stayed.
     private var last: (tokens: [Int32], start: Int)?
     let endOfText: Set<Int32>
+    /// What drafts when the model does not: llama.cpp's way of copying.
+    let copies: (any CopySource)?
+    /// Told every pick and the scores it was made from, to check the picks.
+    var onPick: ((Int32, UnsafeBufferPointer<Float>) -> Void)?
+    private let chatFormat: ChatFormat
+    private let startToken: Int32?
 
-    /// `guesses` is the most of them in a round, and also how far the model can roll back; 0 loads no MTP layer.
-    init(path: String, plan: GuessPlan, guesses: Int) throws {
-        if guesses > 0 { _ = try ModelShape(path: path).guesses(asked: true) }
+    /// `guesses` is the most of them in a round, and also how far the model can roll back. They come from the MTP
+    /// layer, unless `copying` is given; without it 0 loads no MTP layer.
+    init(path: String, plan: GuessPlan, guesses: Int, copying: CopyingMethod? = nil) throws {
+        let shape = try ModelShape(path: path)
+        let drafts = guesses > 0 && copying == nil
+        if drafts { _ = try shape.guesses(asked: true) }
+        chatFormat = shape.architecture.chatFormat
+        copies = copying?.source()
         llama_log_set({ level, text, _ in
             guard level.rawValue >= GGML_LOG_LEVEL_WARN.rawValue, let text else { return }
             fputs(text, stderr)
@@ -60,11 +77,12 @@ final class LlamaGuessingModel: SteppedModel {
         var modelParams = llama_model_default_params()
         modelParams.n_gpu_layers = 999
         modelParams.load_mode = LLAMA_LOAD_MODE_MMAP
-        modelParams.load_mtp = guesses > 0
+        modelParams.load_mtp = drafts
         model = try require(llama_model_load_from_file(path, modelParams), "could not load the model")
         let words = llama_model_get_vocab(model)
         vocabulary = Int(llama_vocab_n_tokens(words))
         endOfText = Set((0..<Int32(vocabulary)).filter { llama_vocab_is_eog(words, $0) })
+        startToken = dendrite_check.startToken(words)
         width = Int(llama_model_n_embd_nextn(model))
 
         var params = llama_context_default_params()
@@ -80,7 +98,7 @@ final class LlamaGuessingModel: SteppedModel {
         context = try require(llama_init_from_model(model, params), "could not create the context")
         batch = try require(llama_batch_ext_init(context), "no batch")
 
-        if guesses > 0 {
+        if drafts {
             params.ctx_type = LLAMA_CONTEXT_TYPE_MTP
             params.ctx_other = context
             params.n_rs_seq = 0
@@ -116,6 +134,13 @@ final class LlamaGuessingModel: SteppedModel {
         llama_free(context)
         llama_model_free(model)
         llama_backend_free()
+    }
+
+    /// A prompt as this file's chat format writes it, with the start token once if the vocabulary wants one.
+    func promptTokens(_ prompt: ReplyPrompt) throws -> [Int32] {
+        let tokens = (startToken.map { [$0] } ?? []) + (try tokenize(prompt.chat(for: chatFormat)))
+        try requireStart(tokens, startToken, prompt.kind)
+        return tokens
     }
 
     /// `parse_special` reads markers such as <|im_start|> as the single tokens they are.
@@ -183,7 +208,7 @@ final class LlamaGuessingModel: SteppedModel {
         if !rows.isEmpty { llama_synchronize(context) }
         last = (tokens, position)
         position += tokens.count
-        return Step(context: context, sampler: sampler, rows: rows, vocabulary: vocabulary)
+        return Step(context: context, sampler: sampler, rows: rows, vocabulary: vocabulary, onPick: onPick)
     }
 
     func keep(_ accepted: Int) throws {
@@ -256,18 +281,38 @@ final class LlamaGuessingModel: SteppedModel {
     }
 }
 
-/// One turn of llama.cpp's side of the whole-reply comparison, one JSON line for each reply.
+/// What one arm of the comparison follows: the prompts the numbers point into, and the replies.
+func followed(texts path: String, arm: GuessArm, mode: ReplyMode, copyPrompts: String, modelBytes: Int? = nil) throws
+    -> (prompts: [ReplyPrompt], texts: GivenTexts) {
+    guard arm == .copy else { return (ReplyPrompt.all, try GivenTexts.read(path, mode: mode)) }
+    guard mode == .greedy else { throw CheckError("the copying arm follows greedy replies only") }
+    let copies = try CopyingReplies.read(replies: path, prompts: copyPrompts)
+    if let modelBytes { try copies.requireModel(bytes: modelBytes) }
+    return (copies.prompts, copies.texts)
+}
+
+/// One turn of llama.cpp's side of the whole-reply comparison, one JSON line for each reply. The arm `copy` needs
+/// `copying`, and its `texts` is a copy-replies.json, whose prompts are in `copyPrompts`.
 func guessSpeed(modelPath: String, texts path: String, arm: GuessArm, mode: ReplyMode, turn: Int, quick: Bool,
-                prompts chosen: [Int]?) throws {
+                prompts chosen: [Int]?, copying: CopyingMethod? = nil,
+                copyPrompts: String = "Tests/Fixtures/copy-prompts.json", rest: Double? = nil) throws {
+    guard (arm == .copy) == (copying != nil) else { throw CheckError("--arm copy goes with --copy, and only it does") }
     try requireGPULock()
-    let plan = GuessPlan(quick: quick)
+    let plan = GuessPlan(quick: quick, rest: rest)
     let prompts = chosen ?? plan.prompts(arm)
-    let texts = try GivenTexts.read(path, mode: mode)
-    let atMost = arm == .four ? plan.fourGuesses : plan.maxGuesses
+    let bytes = try modelInfo(path: modelPath, shape: ModelShape(path: modelPath)).bytes
+    let (all, texts) = try followed(texts: path, arm: arm, mode: mode, copyPrompts: copyPrompts, modelBytes: bytes)
+    guard prompts.allSatisfy(all.indices.contains) else { throw CheckError("--prompts takes 0 to \(all.count - 1)") }
+    let atMost = switch arm {
+    case .guess: plan.maxGuesses
+    case .four: plan.fourGuesses
+    case .plain: 0
+    case .copy: plan.copyGuesses
+    }
     var loaded: LlamaGuessingModel?
     let load = try watched("the load", limit: 120) {
         try milliseconds {
-            let made = try LlamaGuessingModel(path: modelPath, plan: plan, guesses: arm == .plain ? 0 : atMost)
+            let made = try LlamaGuessingModel(path: modelPath, plan: plan, guesses: atMost, copying: copying)
             try made.sample(plan.sampling(.greedy, thinking: false), seed: plan.timedSeed)
             _ = try made.step([0], scores: .last)
             loaded = made
@@ -276,12 +321,15 @@ func guessSpeed(modelPath: String, texts path: String, arm: GuessArm, mode: Repl
     guard let model = loaded else { throw CheckError("nothing was loaded") }
     // Every prompt is checked before the first is timed.
     let asked = try Dictionary(uniqueKeysWithValues: prompts.map { index in
-        (index, try texts.reply(index, promptTokens: model.tokenize(ReplyPrompt.all[index].chat)))
+        (index, try texts.reply(index, promptTokens: model.promptTokens(all[index])))
     })
+    func writer(_ copies: (any CopySource)?) -> FollowingWriter {
+        FollowingWriter(guessing: arm.usesGuessingLayer, atMost: arm.usesGuessingLayer ? atMost : 0, copies: copies)
+    }
 
     func write(_ writer: FollowingWriter, _ index: Int, limit: Int) throws -> MeasuredReply {
         let given = try require(asked[index], "prompt \(index) was not prepared")
-        let sampling = plan.sampling(mode, thinking: ReplyPrompt.all[index].thinking)
+        let sampling = plan.sampling(mode, thinking: all[index].thinking)
         try model.sample(sampling, seed: plan.timedSeed)
         // The settings are only checked by the loop: the engine picks with its own sampler.
         let reply = try watched("a reply", limit: 250) {
@@ -300,14 +348,15 @@ func guessSpeed(modelPath: String, texts path: String, arm: GuessArm, mode: Repl
             })
     }
 
-    let run = GuessSpeedRun(engine: "llama", arm: arm, mode: mode, turn: turn, plan: plan) {
+    let run = GuessSpeedRun(engine: "llama", arm: arm, mode: mode, turn: turn, plan: plan, copying: copying?.name,
+                            asked: all) {
         print($0.jsonLine)
         fflush(stdout)
     }
-    let writer = FollowingWriter(guessing: arm != .plain, atMost: atMost)
+    let kept = writer(model.copies)
     try run.run(prompts: prompts, loadSeconds: load / 1000, warmUp: {
-        _ = try write(FollowingWriter(guessing: arm != .plain, atMost: atMost), prompts[0], limit: plan.warmUpTokens)
-    }, reply: { try write(writer, $0, limit: plan.limit) })
+        _ = try write(writer(copying?.source()), prompts[0], limit: plan.warmUpTokens)
+    }, reply: { try write(kept, $0, limit: plan.limit(arm)) })
 }
 
 /// Writes each prompt's reply once with llama.cpp alone, to be followed by both engines in the timed runs.
@@ -317,7 +366,7 @@ func guessTexts(modelPath: String, out: URL, mode: ReplyMode, quick: Bool) throw
     let writer = FollowingWriter(guessing: false)
     var texts = GivenTexts(mode: mode, replies: [])
     for index in plan.prompts(.guess) {
-        let prompt = try model.tokenize(ReplyPrompt.all[index].chat)
+        let prompt = try model.promptTokens(ReplyPrompt.all[index])
         try model.sample(plan.sampling(mode, thinking: ReplyPrompt.all[index].thinking), seed: plan.textSeed)
         let reply = try watched("writing prompt \(index)", limit: 250) {
             try writer.write(model, prompt: prompt, settings: SamplerSettings(temperature: 0), limit: plan.limit,
@@ -329,4 +378,15 @@ func guessTexts(modelPath: String, out: URL, mode: ReplyMode, quick: Bool) throw
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
     try encoder.encode(texts).write(to: out, options: .atomic)
+}
+
+/// The rounds of llama.cpp's methods on followed replies, without a model: as `dendrite-proof copy-rounds` for ours.
+func copyRounds(replies: [String], methods: [String], prompts: [Int], copyPrompts: String) throws {
+    let files = try replies.map { (path: $0, texts: try CopyingReplies.read(replies: $0, prompts: copyPrompts).texts) }
+    for line in try CopyRoundsReport.lines(settings: methods, files: files, prompts: prompts, rounds: { setting, reply in
+        try dryRounds(prompt: reply.promptTokens, given: reply.tokens, copies: CopyingMethod(setting).source())
+            .map { [$0.guesses, $0.kept] }
+    }) {
+        print(line)
+    }
 }

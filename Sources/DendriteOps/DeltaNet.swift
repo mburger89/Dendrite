@@ -89,12 +89,38 @@ public final class DeltaNetState {
     let history: [any MTLBuffer]
     var current = 0
     /// Rows kept from the last step and not yet in `recurrent`. The conv history starts at the same row.
-    private(set) var carried = 0
+    package private(set) var carried = 0
     /// The rows of the last step that still stand: all of them, or what `keep` left.
     private var lastRows = 0
     private var lastBase = 0
     /// False after `invalidate()`: no step can be encoded until `reset()` or `load`.
     public private(set) var isValid = true
+
+    private static func recurrentBytes(_ shape: DeltaNetShape) -> Int { shape.stateCount * 4 }
+    /// The last raw rows that the convolution and the rows still to be applied need.
+    private static func historyBytes(_ shape: DeltaNetShape, maxRollback: Int) -> Int {
+        (maxRollback + 3) * shape.channels * 4
+    }
+    private static func recordBytes(_ shape: DeltaNetShape) -> Int { shape.record * 4 }
+
+    /// What a copy of one layer's state takes: the recurrent state, the history and the records not yet applied.
+    package static func fixedBytes(shape: DeltaNetShape, maxRollback: Int) -> Int {
+        recurrentBytes(shape) + historyBytes(shape, maxRollback: maxRollback) + maxRollback * recordBytes(shape)
+    }
+
+    /// The lengths of the buffers. `pending` and `history` are two each.
+    private static func lengths(_ shape: DeltaNetShape, maxRollback: Int)
+        -> (recurrent: Int, weights: Int, a: Int, dt: Int, norm: Int, pending: Int, history: Int) {
+        (recurrentBytes(shape), 4 * shape.channels * 4, shape.valueHeads * 4, shape.valueHeads * 4, shape.headSize * 4,
+         max(maxRollback, 1) * recordBytes(shape), historyBytes(shape, maxRollback: maxRollback))
+    }
+
+    /// What the buffers of one layer's state take.
+    package static func bytes(heads: HeadCounts, maxRollback: Int) -> Int {
+        let lengths = lengths(DeltaNetShape(heads), maxRollback: maxRollback)
+        return lengths.recurrent + lengths.weights + lengths.a + lengths.dt + lengths.norm
+            + 2 * (lengths.pending + lengths.history)
+    }
 
     public init(gpu: GPU, heads: HeadCounts, weights: DeltaNetWeights, maxRollback: Int) throws {
         precondition(maxRollback >= 0)
@@ -104,7 +130,8 @@ public final class DeltaNetState {
         precondition(weights.convolution.count == 4 * channels && weights.a.count == shape.valueHeads
             && weights.dtBias.count == shape.valueHeads && weights.norm.count == shape.headSize)
         self.maxRollback = maxRollback
-        recurrent = try gpu.buffer(bytes: shape.stateCount * 4)
+        let lengths = Self.lengths(shape, maxRollback: maxRollback)
+        recurrent = try gpu.buffer(bytes: lengths.recurrent)
         // The kernel wants the four columns apart, each with all its channels together.
         var transposed = [Float](repeating: 0, count: 4 * channels)
         for c in 0..<channels {
@@ -114,10 +141,8 @@ public final class DeltaNetState {
         a = try weights.a.withUnsafeBytes { try gpu.buffer(copying: $0) }
         dt = try weights.dtBias.withUnsafeBytes { try gpu.buffer(copying: $0) }
         norm = try weights.norm.withUnsafeBytes { try gpu.buffer(copying: $0) }
-        let pendingBytes = max(maxRollback, 1) * shape.record * 4
-        pending = [try gpu.buffer(bytes: pendingBytes), try gpu.buffer(bytes: pendingBytes)]
-        let historyBytes = (maxRollback + 3) * channels * 4
-        history = [try gpu.buffer(bytes: historyBytes), try gpu.buffer(bytes: historyBytes)]
+        pending = [try gpu.buffer(bytes: lengths.pending), try gpu.buffer(bytes: lengths.pending)]
+        history = [try gpu.buffer(bytes: lengths.history), try gpu.buffer(bytes: lengths.history)]
         reset()
     }
 
@@ -143,6 +168,43 @@ public final class DeltaNetState {
         reset()
         _ = state.withUnsafeBytes { memcpy(recurrent.contents(), $0.baseAddress, $0.count) }
         _ = rows.withUnsafeBytes { memcpy(history[current].contents(), $0.baseAddress, $0.count) }
+    }
+
+    /// Copies the `fixedBytes` of this layer's state: the recurrent state, the history and the records not yet applied,
+    /// with zeros for what is not in use, so that equal states have equal bytes. Only while no step is running.
+    package func copyFixed(to bytes: UnsafeMutableRawPointer) {
+        let parts = fixedParts(carried: carried)
+        var at = bytes
+        for part in parts {
+            at.copyMemory(from: part.buffer.contents(), byteCount: part.used)
+            (at + part.used).initializeMemory(as: UInt8.self, repeating: 0, count: part.size - part.used)
+            at += part.size
+        }
+    }
+
+    /// The other way round, with the count of carried rows that was `carried` then. An invalidated state stays one:
+    /// `reset()` comes first. Only while no step is running.
+    package func takeFixed(_ bytes: UnsafeRawPointer, carried: Int) {
+        precondition(carried >= 0 && carried <= maxRollback, "at most \(maxRollback) rows are carried")
+        var at = bytes
+        for part in fixedParts(carried: carried) {
+            part.buffer.contents().copyMemory(from: at, byteCount: part.size)
+            at += part.size
+        }
+        self.carried = carried
+        // The taken rows are of no step here: no count satisfies `keep` until the next one.
+        lastRows = carried
+        lastBase = carried + 1
+    }
+
+    /// The buffers of a fixed part in its order, what each takes of it, and how much of that is in use.
+    private func fixedParts(carried: Int) -> [(buffer: any MTLBuffer, size: Int, used: Int)] {
+        let recurrentBytes = Self.recurrentBytes(shape)
+        return [
+            (recurrent, recurrentBytes, recurrentBytes),
+            (history[current], Self.historyBytes(shape, maxRollback: maxRollback), (carried + 3) * shape.channels * 4),
+            (pending[current], maxRollback * Self.recordBytes(shape), carried * Self.recordBytes(shape)),
+        ]
     }
 
     /// Of the last step's rows, the first `accepted` stay. Without a call, all of them do.
@@ -184,6 +246,13 @@ public final class DeltaNet {
     private let carry, prepare, state: any MTLComputePipelineState
     private let records: any MTLBuffer
 
+    private static func recordsBytes(_ shape: DeltaNetShape, maxRows: Int) -> Int { maxRows * shape.record * 4 }
+
+    /// What the scratch of the kernels takes.
+    package static func bytes(heads: HeadCounts, maxRows: Int) -> Int {
+        recordsBytes(DeltaNetShape(heads), maxRows: maxRows)
+    }
+
     /// With `writesDelta`, `encode` also needs a buffer for the delta-net's own output, before norm and gate.
     public init(gpu: GPU, heads: HeadCounts, maxRows: Int, rowsPerSIMDGroup: Int? = nil,
                 writesDelta: Bool = false) throws {
@@ -192,7 +261,8 @@ public final class DeltaNet {
         self.writesDelta = writesDelta
         let shape = DeltaNetShape(heads)
         self.shape = shape
-        let library = try KernelLibrary(gpu: gpu, sources: ["deltanet.metal"], bundle: .module, macros: heads.macros)
+        let library = try KernelLibrary(gpu: gpu, sources: ["deltanet.metal"], bundle: OpsKernels.bundle(),
+                                        macros: heads.macros)
         let constants: [Int: Int32] = [0: writesDelta ? 1 : 0]
         carry = try library.pipeline("dn_carry", constants: constants)
         prepare = try library.pipeline("dn_prepare", constants: constants)
@@ -216,7 +286,7 @@ public final class DeltaNet {
         guard state.threadExecutionWidth == 32 else {
             throw DeltaNetError.needsSIMDWidth32(state.threadExecutionWidth)
         }
-        records = try gpu.buffer(bytes: maxRows * shape.record * 4)
+        records = try gpu.buffer(bytes: Self.recordsBytes(shape, maxRows: maxRows))
     }
 
     /// One step of one layer. All buffers hold Float32, one row per token: `qkv` [rows, channels], `z` and `output`

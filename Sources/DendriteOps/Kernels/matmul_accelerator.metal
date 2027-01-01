@@ -1,4 +1,4 @@
-// Kernels of the accelerator path, for many rows. Compiled after unpack.h.metal.
+// Kernels of the accelerator path, for many rows. Compiled after unpack.h.metal and large_inputs.h.metal.
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
@@ -76,6 +76,37 @@ static inline void accel_unpack(device const uchar *row, uint first, uint count,
 kernel void accel_half(device const float *x [[buffer(0)]], device half *out [[buffer(1)]],
                        uint at [[thread_position_in_grid]]) {
     out[at] = half(x[at]);
+}
+
+// `accel_half` for large inputs (see large_inputs.h.metal): one threadgroup per row. It converts the row while it looks
+// for the largest value, so that a row that needs no scaling, which is nearly every row, is read once. A row that does
+// is converted again.
+kernel void accel_half_large(device const float *x [[buffer(0)]], device half *out [[buffer(1)]],
+                             device uint *exponents [[buffer(2)]], constant uint &inputs [[buffer(3)]],
+                             uint row [[threadgroup_position_in_grid]], uint me [[thread_index_in_threadgroup]],
+                             uint threads [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                             uint sgs [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float *from = x + size_t(row) * inputs;
+    device half *to = out + size_t(row) * inputs;
+    uint seen = 0;
+    for (uint i = me; i < inputs; i += threads) {
+        float value = from[i];
+        seen = max(seen, dnr_size(value));
+        to[i] = half(value);
+    }
+    threadgroup uint parts[8];
+    uint exponent = dnr_row_exponent(seen, parts, sg, sgs, lane);
+    if (me == 0) exponents[row] = exponent;
+    if (exponent == 0) return;
+    float scale = dnr_scale_down(exponent);
+    for (uint i = me; i < inputs; i += threads) to[i] = half(from[i] * scale);
+}
+
+// The results of the scaled rows back, one threadgroup per row.
+kernel void accel_scale_back(device float *y [[buffer(0)]], device const uint *exponents [[buffer(1)]],
+                             constant uint &outputs [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                             uint me [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+    dnr_scale_back(y + size_t(row) * outputs, outputs, exponents[row], me, threads);
 }
 
 // Y[rows][outputs] = X[rows][inputs] · W[outputs][inputs]ᵀ, a tile of MT × NT per threadgroup. The threadgroups

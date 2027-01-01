@@ -1,4 +1,5 @@
 import DendriteGGUF
+import DendriteTestSupport
 import Testing
 @testable import DendriteQwen
 

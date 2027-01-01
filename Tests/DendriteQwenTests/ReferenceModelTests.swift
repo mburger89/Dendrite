@@ -35,6 +35,22 @@ private let folders: [(String, ModelFile)] = [
         }
     }
 
+    /// Every reading of a plain file was made by a program that records the model.
+    @Test func aPlainFilesReadingThatRecordsNoModelIsRefused() throws {
+        for architecture in ["llama", "mistral3", "qwen2", "qwen3"] {
+            #expect(throws: ProofFailure.self) {
+                try requireRecordedModel(nil, in: "long.1.json", bytes: 5, architecture: architecture)
+            }
+        }
+        // The older folders of the Qwen3.5 files have some without.
+        try requireRecordedModel(nil, in: "code.1.json", bytes: 5, architecture: "qwen35")
+    }
+
+    @Test func theTablesGoToTheResultsPageOfTheFilesKind() {
+        #expect(resultsPage(architecture: "qwen35") == "docs/whole-model-results.md")
+        #expect(resultsPage(architecture: "mistral3") == "docs/llama-mistral-results.md")
+    }
+
     /// What a command says when it is given a folder of another model, here a tiny made-up one.
     private func failure(_ command: any ProofCommand.Type, folder: String) throws -> String {
         let model = try TinyModel(seed: 3).write()

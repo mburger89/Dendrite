@@ -16,7 +16,7 @@ public final class Argmax {
         scores = try gpu.buffer(bytes: columns * 4)
         best = try gpu.buffer(bytes: chunks * 8)
         picks = try gpu.buffer(bytes: 4)
-        let library = try KernelLibrary(gpu: gpu, sources: ["argmax.metal"], bundle: OpsKernels.bundle)
+        let library = try KernelLibrary(gpu: gpu, sources: ["argmax.metal"], bundle: OpsKernels.bundle())
         findChunks = try library.pipeline("argmax_chunks", constants: [:])
         findRows = try library.pipeline("argmax_rows", constants: [:])
     }

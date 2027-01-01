@@ -42,6 +42,19 @@ private func records(_ part: SpeedPart, _ engine: FakeEngine, quick: Bool = fals
     return records
 }
 
+/// Plays a session: notes what it was asked and gives made-up times.
+private final class FakeSession: SpeedSession {
+    var asked: [(prompt: Int, limit: Int)] = []
+    /// The time of the next token, by the count of the runs so far.
+    var time: (Int) -> Double = { _ in 10 }
+
+    func write(after prompt: [Int32], limit: Int) throws -> SessionWrite {
+        asked.append((prompt.count, limit))
+        return SessionWrite(written: (0..<Int32(limit)).map { $0 }, stepMs: (0..<limit - 1).map { _ in time(asked.count) },
+                            writeSeconds: 2, callMs: 2100)
+    }
+}
+
 @Suite struct SpeedPlanTests {
     @Test func readsGoInStepsOf512() {
         #expect(SpeedPlan().readSteps(2000) == [512, 512, 512, 464])
@@ -60,13 +73,29 @@ private func records(_ part: SpeedPart, _ engine: FakeEngine, quick: Bool = fals
 
 @Suite struct SpeedTurnTests {
     @Test func writingAndCheckingAreOneOrderReadingBoth() {
-        #expect(SpeedPart.write.turns("ours") == [1, 4] && SpeedPart.check.turns("llama") == [2, 3])
-        #expect(SpeedPart.read512.turns("ours") == [1, 4, 6, 7] && SpeedPart.read8000.turns("llama") == [2, 3, 5, 8])
-        #expect(SpeedPart.pause.turns("ours") == [1, 4] && SpeedPart.pause.turns("llama") == [2, 3])
+        // Four pairs of turns for everything compared, ours first in two of them: a balanced order.
+        for part in [SpeedPart.write, .write2000, .write6000, .check, .read512, .read2000, .read8000, .pause] {
+            #expect(part.turns("ours") == [1, 4, 6, 7] && part.turns("llama") == [2, 3, 5, 8])
+        }
+        // llama.cpp has no session: its turns are ours alone.
+        #expect(SpeedPart.session6000.turns("ours") == [1, 4, 6, 7] && SpeedPart.session6000.turns("llama") == [])
     }
 }
 
 @Suite struct SpeedRunTests {
+    /// The same rule as for a reply: what a warm machine timed is run again.
+    @Test func aWarmMachineMakesTimingsNoisy() throws {
+        for state in [0, 1] {
+            let engine = FakeEngine()
+            var all: [SpeedRecord] = []
+            let run = SpeedRun(engine: engine, name: "ours", turn: 1, plan: SpeedPlan(), pause: { _ in },
+                               thermal: { engine.steps > 0 ? state : 0 }) { all.append($0) }
+            try run.run(.write)
+            try run.run(.read512)
+            #expect(all.map(\.noisy) == [state == 1, state == 1], "thermal state \(state)")
+        }
+    }
+
     @Test func writingFeedsThePickAndTimes200AfterTheWarmUp() throws {
         let engine = FakeEngine()
         let all = try records(.write, engine)
@@ -78,6 +107,56 @@ private func records(_ part: SpeedPart, _ engine: FakeEngine, quick: Bool = fals
         // The prompt's pick is read first, then each step's own.
         #expect(Array(engine.read[512..<516]) == [1, 2, 3, 4])
         #expect(write.written.first == 4)
+    }
+
+    /// The same writing after a longer prompt, which is read in steps of 512 and not timed.
+    @Test(arguments: [(SpeedPart.write2000, 2000, "write 2000", [512, 512, 512, 464]),
+                      (.write6000, 6000, "write 6000", Array(repeating: 512, count: 11) + [368])])
+    func longWritingReadsItsPromptInStepsAndThenWritesAsWritingDoes(part: SpeedPart, prompt: Int, label: String,
+                                                                    steps: [Int]) throws {
+        let engine = FakeEngine()
+        let write = try #require(try records(part, engine).first)
+        #expect(write.kind == .write && write.part == part && write.label == label)
+        #expect(write.wallMs.count == 200 && write.written.count == 200)
+        var position = 0
+        let reading = steps.map { count in
+            defer { position += count }
+            return "step \(count) at \(position)"
+        }
+        #expect(Array(engine.calls.prefix(steps.count + 2)) == ["reset"] + reading + ["step 1 at \(prompt)"])
+        #expect(engine.steps == steps.count + 3 + 200)
+        #expect(Array(engine.read[0..<prompt]) == Array(SpeedPlan().tokens()[0..<prompt]))
+    }
+
+    /// The session is asked for the prompt and tokens of `write-6000`, and every run of it is recorded.
+    @Test func theSessionPartRecordsTheTimesOfEveryToken() throws {
+        let session = FakeSession()
+        var all: [SpeedRecord] = []
+        try SpeedRun(engine: FakeEngine(), name: "ours", turn: 4, plan: SpeedPlan(), pause: { _ in },
+                     thermal: { 0 }) { all.append($0) }.run(session)
+        let record = try #require(all.first)
+        #expect(all.count == 1 && record.part == .session6000 && record.kind == .session && record.turn == 4)
+        #expect(record.label == "session 6000" && record.wallMs.count == 199 && record.written.count == 200)
+        #expect(record.seconds == 2 && record.callMs == 2100 && record.attempts == 1 && !record.noisy)
+        #expect(session.asked.map(\.prompt) == [6000] && session.asked.map(\.limit) == [200])
+    }
+
+    @Test func aSessionThatDriftsIsRunAgain() throws {
+        let session = FakeSession()
+        var steps = 0
+        session.time = { _ in
+            steps += 1
+            return steps % 199 > 100 ? 12 : 10
+        }
+        var all: [SpeedRecord] = []
+        try SpeedRun(engine: FakeEngine(), name: "ours", turn: 1, plan: SpeedPlan(), pause: { _ in },
+                     thermal: { 0 }) { all.append($0) }.run(session)
+        #expect(session.asked.count == 2 && all.first?.noisy == true && all.first?.attempts == 2)
+    }
+
+    /// The session part has no engine to drive, so it cannot be run as the others.
+    @Test func theSessionPartIsNotRunAsAnEnginePart() {
+        #expect(throws: SpeedError.self) { _ = try records(.session6000, FakeEngine()) }
     }
 
     @Test func oneSlowTokenDoesNotMakeWritingNoisyButASlowStretchDoes() throws {

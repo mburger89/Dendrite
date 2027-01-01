@@ -1,6 +1,11 @@
 /// What is measured. A part is one hold, or for reading four, of two turns each.
 public enum SpeedPart: String, CaseIterable, Codable, Sendable {
     case write, check
+    /// `write`'s writing after a longer prompt.
+    case write2000 = "write-2000"
+    case write6000 = "write-6000"
+    /// `write-6000`'s prompt and tokens through Dendrite's session, which llama.cpp has no counterpart of.
+    case session6000 = "session-6000"
     case read512 = "read-512"
     case read2000 = "read-2000"
     case read8000 = "read-8000"
@@ -9,15 +14,11 @@ public enum SpeedPart: String, CaseIterable, Codable, Sendable {
     /// A diagnosis, not part of the comparison: does a step get slower the longer the GPU has worked?
     case steady
 
-    /// The turns an engine has in a whole run of the part: ours, llama.cpp's, llama.cpp's, ours, and for reading also
-    /// llama.cpp's, ours, ours, llama.cpp's, as `scripts/speed-compare.sh` runs them.
+    /// The turns an engine has in a whole run of the part, as `scripts/speed-compare.sh` runs them: four pairs, each
+    /// in a hold of its own, ours first, then llama.cpp's twice, then ours.
     public func turns(_ engine: String) -> [Int] {
-        switch self {
-        case .write, .check: engine == "ours" ? [1, 4] : [2, 3]
-        case .read512, .read2000, .read8000: engine == "ours" ? [1, 4, 6, 7] : [2, 3, 5, 8]
-        case .pause: engine == "ours" ? [1, 4] : [2, 3]
-        case .steady: []
-        }
+        if self == .steady || (self == .session6000 && engine != "ours") { return [] }
+        return engine == "ours" ? [1, 4, 6, 7] : [2, 3, 5, 8]
     }
 }
 
@@ -64,15 +65,25 @@ public struct SpeedPlan: Sendable {
         pauseSamples = quick ? 2 : 5
     }
 
+    /// The tokens read before the writing that a part times; nil for a part that times none.
+    public func writingPrompt(_ part: SpeedPart) -> Int? {
+        switch part {
+        case .write: promptTokens
+        case .write2000: 2000
+        case .write6000, .session6000: 6000
+        case .check, .read512, .read2000, .read8000, .pause, .steady: nil
+        }
+    }
+
     public func reads(_ part: SpeedPart) -> [Read] {
         let runs = quick ? 1 : 3
         return switch part {
         case .read512: [Read(tokens: 512, runs: runs, attempts: maxAttempts)]
         case .read2000: [Read(tokens: 2000, runs: runs, attempts: maxAttempts)]
-        // Run again it would not end within its hold of 10 minutes.
-        // And two runs a turn, eight for each engine in all, keep its four holds short.
+        // Run again it would take too much of its hold.
+        // And two runs a turn, eight for each engine in all, keep its holds short.
         case .read8000: [Read(tokens: 8000, runs: quick ? 1 : 2, attempts: 1)]
-        case .write, .check, .pause, .steady: []
+        case .write, .write2000, .write6000, .session6000, .check, .pause, .steady: []
         }
     }
 

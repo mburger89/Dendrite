@@ -48,7 +48,13 @@ private func put(_ text: String, _ name: String, in folder: URL) throws {
             ]
             put(UInt32(3))
             put(UInt64(0))  // tensors
-            put(UInt64(numbers.count))
+            put(UInt64(numbers.count + 1))
+            let architecture = "general.architecture"
+            put(UInt64(architecture.utf8.count))
+            file.append(contentsOf: architecture.utf8)
+            put(UInt32(8))  // string
+            put(UInt64(6))
+            file.append(contentsOf: "qwen35".utf8)
             for (key, value) in numbers {
                 put(UInt64(key.utf8.count))
                 file.append(contentsOf: key.utf8)

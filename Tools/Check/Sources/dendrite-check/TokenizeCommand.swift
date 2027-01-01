@@ -11,6 +11,10 @@ struct TokenizeReference: Encodable {
     }
     let count: Int
     let endOfText: [Int32]
+    /// The token llama.cpp puts before a text when asked to add the special ones; left out when it adds none.
+    let startToken: Int32?
+    /// The first text encoded that way, markers read as their tokens.
+    let added: [Int32]
     /// In the order of the texts.
     let texts: [Entry]
 }
@@ -27,12 +31,12 @@ func tokenize(modelPath: String, file: URL, out: URL) throws {
     let vocabulary = try require(llama_model_get_vocab(model), "no vocabulary")
     let texts = try JSONDecoder().decode([String].self, from: Data(contentsOf: file))
 
-    func encode(_ text: String, parsesSpecial: Bool) throws -> [Int32] {
+    func encode(_ text: String, parsesSpecial: Bool, addsSpecial: Bool = false) throws -> [Int32] {
         // The length is passed, so a zero byte in the text does not end it.
         let bytes = text.utf8.map { CChar(bitPattern: $0) } + [0]
         var ids = [llama_token](repeating: 0, count: bytes.count + 8)
         let n = bytes.withUnsafeBufferPointer {
-            llama_tokenize(vocabulary, $0.baseAddress, Int32(bytes.count - 1), &ids, Int32(ids.count), false, parsesSpecial)
+            llama_tokenize(vocabulary, $0.baseAddress, Int32(bytes.count - 1), &ids, Int32(ids.count), addsSpecial, parsesSpecial)
         }
         guard n >= 0 else { throw CheckError("llama_tokenize failed") }
         return Array(ids[0..<Int(n)])
@@ -45,6 +49,8 @@ func tokenize(modelPath: String, file: URL, out: URL) throws {
     }
     let count = llama_vocab_n_tokens(vocabulary)
     let reference = TokenizeReference(count: Int(count), endOfText: (0..<count).filter { llama_vocab_is_eog(vocabulary, $0) },
+                                      startToken: llama_vocab_get_add_bos(vocabulary) ? llama_vocab_bos(vocabulary) : nil,
+                                      added: try encode(texts.first ?? "", parsesSpecial: true, addsSpecial: true),
                                       texts: entries)
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys

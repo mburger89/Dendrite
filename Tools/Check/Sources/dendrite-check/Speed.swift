@@ -9,7 +9,7 @@ import llama
 /// needs, so that llama.cpp writes and reads at its best: no MTP context, no hidden states handed out, one sequence,
 /// rollback snapshots only for the checks. The micro-batch is 512, the size of one of our steps; Bismuth takes 256 for
 /// this model, which makes reading pass over the weights twice as often.
-func speed(modelPath: String, part: SpeedPart, turn: Int, quick: Bool, rest: Double) throws {
+func speed(modelPath: String, parts: [SpeedPart], turn: Int, quick: Bool, rest: Double) throws {
     try requireGPULock()
     let plan = SpeedPlan(quick: quick)
     let first = plan.tokens()[0]
@@ -17,7 +17,7 @@ func speed(modelPath: String, part: SpeedPart, turn: Int, quick: Bool, rest: Dou
     let load = try watched("the load and the first step", limit: 120) {
         try milliseconds {
             let made = try LlamaSpeedEngine(path: modelPath, plan: plan,
-                                            rollbackSnapshots: part == .check ? plan.maxGuesses : 0)
+                                            rollbackSnapshots: parts.contains(.check) ? plan.maxGuesses : 0)
             _ = try made.timedStep([first], allScored: false)
             engine = made
         }
@@ -27,9 +27,22 @@ func speed(modelPath: String, part: SpeedPart, turn: Int, quick: Bool, rest: Dou
         print($0.jsonLine)
         fflush(stdout)
     }
-    run.memory(part, kind: .load, seconds: load / 1000)
-    try run.run(part)
-    run.memory(part, kind: .memory)
+    run.memory(parts[0], kind: .load, seconds: load / 1000)
+    for part in parts {
+        try run.run(part)
+        run.memory(part, kind: .memory)
+    }
+}
+
+/// `--part`: one part or a list of them, which one load serves, as `dendrite-proof speed` takes it.
+func speedParts(_ text: String) throws -> [SpeedPart] {
+    try text.split(separator: ",", omittingEmptySubsequences: false).map {
+        guard let part = SpeedPart(rawValue: String($0)), part != .session6000 else {
+            let taken = SpeedPart.allCases.filter { $0 != .session6000 }.map(\.rawValue).joined(separator: ", ")
+            throw CheckError("--part takes \(taken), not '\($0)'")
+        }
+        return part
+    }
 }
 
 final class LlamaSpeedEngine: SpeedEngine {

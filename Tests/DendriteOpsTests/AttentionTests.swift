@@ -21,9 +21,11 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
         let qg = random.floats(rows * count * 512, scale: 4), k = random.floats(rows * 1024, scale: 4)
         let v = random.floats(rows * 1024, scale: 4)
         let qWeight = random.floats(width, scale: 2), kWeight = random.floats(width, scale: 2)
-        let prepare = try QueryKeyPrepare(gpu: gpu, heads: heads, maxTokens: 8192)
-        let cache = try KVCache(gpu: gpu, maxTokens: 8192)
-        let q = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, heads: heads))
+        let table = try PositionTable(gpu: gpu, shape: heads.attention, base: Reference.base, arithmetic: .llamaSteps,
+                                      maxTokens: 8192)
+        let prepare = try QueryKeyPrepare(gpu: gpu, shape: heads.attention, positions: table)
+        let cache = try KVCache(gpu: gpu, shape: heads.attention, maxTokens: 8192)
+        let q = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, shape: heads.attention))
         let qgBuffer = try floatBuffer(gpu, qg), kBuffer = try floatBuffer(gpu, k), vBuffer = try floatBuffer(gpu, v)
         let qWeights = try floatBuffer(gpu, qWeight), kWeights = try floatBuffer(gpu, kWeight)
         _ = try CommandStream(gpu: gpu).run { e in
@@ -67,35 +69,46 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
         (1, 0), (5, 0), (1, 512), (5, 512), (17, 63), (511, 1), (512, 0), (5, 4096), (1, 4096), (64, 1000),
     ]
 
-    static let tunings = [AttentionTuning(), AttentionTuning(rowsPerBlock: 4, minKeysPerChunk: 64, keysPerStep: 32),
-                          AttentionTuning(acceleratorFromRows: 1)]
-
-    @Test(arguments: bothSizes, cases)
-    func attentionMatchesSwift(heads: HeadCounts, shape: (rows: Int, position: Int)) throws {
-        for tuning in Self.tunings { try check(heads, shape, tuning) }
+    /// The shape's own tuning, the largest block it can have, a block of 4 with a shorter step, and the accelerators
+    /// from the first row. Each different setting once: for Qwen3.5 the first two are the same.
+    static func tunings(_ shape: AttentionShape) -> [AttentionTuning] {
+        let largest = AttentionTuning(rowsPerBlock: shape.maxRowsPerBlock)
+        let smaller = AttentionTuning(rowsPerBlock: min(4, shape.maxRowsPerBlock), minKeysPerChunk: 64, keysPerStep: 32)
+        var accelerated = shape.defaultTuning
+        accelerated.acceleratorFromRows = 1
+        var seen: Set<[Int]> = []
+        return [shape.defaultTuning, largest, smaller, accelerated].filter {
+            seen.insert([$0.rowsPerBlock, $0.minKeysPerChunk, $0.keysPerStep, $0.threads, $0.acceleratorFromRows]).inserted
+        }
     }
 
-    private func check(_ heads: HeadCounts, _ shape: (rows: Int, position: Int), _ tuning: AttentionTuning) throws {
-        let count = heads.query, gatedWidth = count * width
+    @Test(arguments: allShapes, cases)
+    func attentionMatchesSwift(attention: AttentionShape, shape: (rows: Int, position: Int)) throws {
+        for tuning in Self.tunings(attention) { try check(attention, shape, tuning) }
+    }
+
+    private func check(_ heads: AttentionShape, _ shape: (rows: Int, position: Int), _ tuning: AttentionTuning) throws {
+        let width = heads.headWidth, count = heads.queryHeads, queryWidth = count * width
         let (rows, position) = shape
         let gpu = try GPU()
         var random = SeededFloats(state: 6)
-        let cache = try KVCache(gpu: gpu, maxTokens: position + rows)
+        let cache = try KVCache(gpu: gpu, shape: heads, maxTokens: position + rows)
         let capacity = cache.capacity
-        let keys = halves(&random, 4 * capacity * width, scale: 2)
-        let values = halves(&random, 4 * capacity * width, scale: 2)
+        let keys = halves(&random, heads.kvHeads * capacity * width, scale: 2)
+        let values = halves(&random, heads.kvHeads * capacity * width, scale: 2)
         keys.withUnsafeBytes { cache.keyBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         values.withUnsafeBytes { cache.valueBuffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         // Large enough that the softmax is peaked, as it is in a real model.
-        let q = random.floats(rows * gatedWidth, scale: 3)
-        let qg = random.floats(rows * 2 * gatedWidth, scale: 3)
-        let attention = try Attention(gpu: gpu, heads: heads, maxRows: rows, tuning: tuning)
-        let prepare = try QueryKeyPrepare(gpu: gpu, heads: heads, maxTokens: 1)
+        let q = random.floats(rows * queryWidth, scale: 3)
+        let qg = heads.hasGate ? random.floats(rows * 2 * queryWidth, scale: 3) : []
+        let attention = try Attention(gpu: gpu, shape: heads, maxRows: rows, tuning: tuning)
+        let table = try PositionTable(gpu: gpu, shape: heads, base: Reference.base, arithmetic: .llamaSteps, maxTokens: 1)
+        let prepare = try QueryKeyPrepare(gpu: gpu, shape: heads, positions: table)
         #expect(attention.usesAccelerators(rows: rows) == (gpu.hasAccelerators && rows >= tuning.acceleratorFromRows))
-        let output = try gpu.buffer(bytes: rows * gatedWidth * 4)
-        let qBuffer = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, heads: heads))
-        let qgBuffer = try floatBuffer(gpu, qg)
-        let stored = qBuffer.contents().bindMemory(to: Float.self, capacity: rows * gatedWidth)
+        let output = try gpu.buffer(bytes: rows * queryWidth * 4)
+        let qBuffer = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, shape: heads))
+        let qgBuffer = heads.hasGate ? try floatBuffer(gpu, qg) : nil
+        let stored = qBuffer.contents().bindMemory(to: Float.self, capacity: rows * queryWidth)
         for r in 0..<rows {
             for h in 0..<count {
                 let offset = prepare.queryOffset(head: h, row: r, rows: rows)
@@ -111,16 +124,20 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
         let floatKeys = keys.map { Float($0) }, floatValues = values.map { Float($0) }
         var ours: [Float] = [], expected: [Float] = []
         for r in checked {
-            ours += floats(output, offset: r * gatedWidth * 4, count: gatedWidth)
+            ours += floats(output, offset: r * queryWidth * 4, count: queryWidth)
             for h in 0..<count {
                 let query = Array(q[(r * count + h) * width..<(r * count + h + 1) * width])
                 let out = Reference.attention(query: query, keys: floatKeys, values: floatValues, capacity: capacity,
-                                              kvHead: h / (count / 4), visible: position + r + 1)
-                let gate = (r * count + h) * 512 + width
+                                              kvHead: h / heads.queriesPerKVHead, visible: position + r + 1)
+                guard heads.hasGate else {
+                    expected += out
+                    continue
+                }
+                let gate = (r * count + h) * 2 * width + width
                 expected += (0..<width).map { out[$0] / (1 + exp(-qg[gate + $0])) }
             }
         }
-        #expect(relativeError(ours, expected) < 2e-5)
+        #expect(relativeError(ours, expected) < 2e-5, "\(tuning)")
     }
 }
 
@@ -150,36 +167,39 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
     /// A cache and the queries and gates of one step, with made-up values.
     private struct Rig {
         let gpu: GPU
-        let heads: HeadCounts
+        let heads: AttentionShape
         /// The queries' numbers in a row.
         let gatedWidth: Int
         let cache: KVCache
-        let queries, gates: any MTLBuffer
+        let queries: any MTLBuffer
+        /// Nil without a gate.
+        let gates: (any MTLBuffer)?
         let rows, position: Int
 
-        init(_ heads: HeadCounts, _ shape: Shape) throws {
+        init(_ heads: AttentionShape, _ shape: Shape) throws {
             gpu = try GPU()
             self.heads = heads
-            gatedWidth = heads.query * width
+            gatedWidth = heads.queryHeads * heads.headWidth
             var random = SeededFloats(state: 7)
             rows = shape.rows
             position = shape.position
-            cache = try KVCache(gpu: gpu, maxTokens: position + rows)
-            let count = 4 * cache.capacity * width
+            cache = try KVCache(gpu: gpu, shape: heads, maxTokens: position + rows)
+            let count = heads.kvHeads * cache.capacity * heads.headWidth
             for (buffer, scale) in [(cache.keyBuffer, shape.keys), (cache.valueBuffer, shape.values)] {
                 let values = halves(&random, count, scale: scale)
                 values.withUnsafeBytes { buffer.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
             }
-            queries = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, heads: heads))
+            queries = try gpu.buffer(bytes: Attention.queryBytes(rows: rows, shape: heads))
             let stored = queries.contents().bindMemory(to: Float.self, capacity: rows * gatedWidth)
             for i in 0..<rows * gatedWidth { stored[i] = random.next() * shape.queries }
-            gates = try floatBuffer(gpu, random.floats(rows * 2 * gatedWidth, scale: 3))
+            gates = heads.hasGate ? try floatBuffer(gpu, random.floats(rows * 2 * gatedWidth, scale: 3)) : nil
         }
 
         /// The path the rows take when the accelerators start at `from` rows.
         func attention(from: Int) throws -> Attention {
-            let attention = try Attention(gpu: gpu, heads: heads, maxRows: rows,
-                                          tuning: AttentionTuning(acceleratorFromRows: from))
+            var tuning = heads.defaultTuning
+            tuning.acceleratorFromRows = from
+            let attention = try Attention(gpu: gpu, shape: heads, maxRows: rows, tuning: tuning)
             #expect(attention.usesAccelerators(rows: rows) == (rows >= from))
             return attention
         }
@@ -198,8 +218,8 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
         }
     }
 
-    @Test(.enabled(if: (try? GPU())?.hasAccelerators == true), arguments: bothSizes, shapes)
-    func matchesTheFloatPath(heads: HeadCounts, shape: Shape) throws {
+    @Test(.enabled(if: (try? GPU())?.hasAccelerators == true), arguments: allShapes, shapes)
+    func matchesTheFloatPath(heads: AttentionShape, shape: Shape) throws {
         let rig = try Rig(heads, shape)
         let error = worstRowError(try rig.output(from: 1), try rig.output(from: .max), outputs: rig.gatedWidth)
         print("accelerated attention, \(shape): worst row \(error)")
@@ -209,8 +229,8 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
     /// The kernel runs some of its cooperative operations with no barrier between them, which the language allows. The
     /// same step has to give the same bits every time. `DENDRITE_REPEATS` asks for a longer run.
     @Test(.enabled(if: (try? GPU())?.hasAccelerators == true),
-          arguments: bothSizes, [Shape(rows: 512, position: 4096), Shape(rows: 33, position: 7000)])
-    func givesTheSameBitsEveryTime(heads: HeadCounts, shape: Shape) throws {
+          arguments: allShapes, [Shape(rows: 512, position: 4096), Shape(rows: 33, position: 7000)])
+    func givesTheSameBitsEveryTime(heads: AttentionShape, shape: Shape) throws {
         let repeats = ProcessInfo.processInfo.environment["DENDRITE_REPEATS"].flatMap(Int.init) ?? 100
         let rig = try Rig(heads, shape)
         let attention = try rig.attention(from: 1)
@@ -230,9 +250,10 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
 
     /// A NaN must reach the output, where the sampler's caller can see it, rather than be dropped by the `max` of the
     /// softmax or by the matrix unit.
-    @Test(.enabled(if: (try? GPU())?.hasAccelerators == true), arguments: bothSizes)
-    func aNaNReachesTheOutput(heads: HeadCounts) throws {
-        let rows = 8, position = 300, count = heads.query, perKVHead = count / 4
+    @Test(.enabled(if: (try? GPU())?.hasAccelerators == true), arguments: allShapes)
+    func aNaNReachesTheOutput(heads: AttentionShape) throws {
+        let rows = 8, position = 300, count = heads.queryHeads, perKVHead = heads.queriesPerKVHead
+        let width = heads.headWidth
         func isNaN(_ output: [Float], row: Int, head: Int) -> Bool {
             output[(row * count + head) * width..<(row * count + head + 1) * width].allSatisfy(\.isNaN)
         }
@@ -241,7 +262,8 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
         }
 
         let query = try Rig(heads, Shape(rows: rows, position: position))
-        let prepare = try QueryKeyPrepare(gpu: query.gpu, heads: heads, maxTokens: 1)
+        let table = try PositionTable(gpu: query.gpu, shape: heads, base: Reference.base, arithmetic: .llamaSteps, maxTokens: 1)
+        let prepare = try QueryKeyPrepare(gpu: query.gpu, shape: heads, positions: table)
         query.queries.contents().bindMemory(to: Float.self, capacity: rows * query.gatedWidth)[
             prepare.queryOffset(head: 7, row: 3, rows: rows) + 5] = .nan
         let fromQuery = try query.output(from: 1)
@@ -275,22 +297,26 @@ private func halves(_ random: inout SeededFloats, _ count: Int, scale: Float) ->
     }
 
     /// With accelerators the float path only sees rows below the limit, and its sums are no larger than those need:
-    /// five rows' queries, rounded up to the tiles of 8, in each unit.
-    @Test(arguments: [(HeadCounts.qwen27B, 32), (HeadCounts.qwen9B, 24)])
-    func theFloatPathsSumsAreSizedForItsRows(heads: HeadCounts, queries: Int) throws {
+    /// a block's queries, rounded up to the tiles of 8, in each unit.
+    @Test(arguments: [(AttentionShape.qwen27B, 32), (.qwen9B, 24), (.plain32, 24), (.qwen3, 24), (.qwen25, 32)])
+    func theFloatPathsSumsAreSizedForItsRows(heads: AttentionShape, queries: Int) throws {
         let gpu = try GPU()
-        let attention = try Attention(gpu: gpu, heads: heads, maxRows: 512)
-        let units = gpu.hasAccelerators ? 128 : 412
-        #expect(attention.sumsLength == units * queries * width * 4)
+        var tuning = heads.defaultTuning
+        tuning.rowsPerBlock = min(5, heads.maxRowsPerBlock)
+        let attention = try Attention(gpu: gpu, shape: heads, maxRows: 512, tuning: tuning)
+        let blocks = (512 + tuning.rowsPerBlock - 1) / tuning.rowsPerBlock
+        let units = gpu.hasAccelerators ? 128 : max(128, heads.kvHeads * blocks)
+        #expect(attention.sumsLength == units * queries * heads.headWidth * 4)
     }
 
-    /// Two sizes in one process, each made before the other runs and then run in turns, in one command buffer: a
-    /// kernel compiled for one must never serve the other.
-    @Test(arguments: [1, 8])
-    func bothSizesInOneProcess(rows: Int) throws {
+    /// Several shapes in one process, each made before another runs and then run in turns, in one command buffer: a
+    /// kernel compiled for one must never serve another.
+    @Test(arguments: [bothSizes.map(\.attention), [.qwen27B, .plain32], [.plain32, .qwen3], [.qwen25, .plain32]],
+          [1, 8])
+    func twoShapesInOneProcess(pair: [AttentionShape], rows: Int) throws {
         let gpu = try GPU()
         let shape = Shape(rows: rows, position: 300)
-        let rigs = try bothSizes.map { try Rig($0, shape) }
+        let rigs = try pair.map { try Rig($0, shape) }
         // One row takes the float kernel and eight the accelerators', so that both kernels are run in turns.
         let from = rows == 1 ? Int.max : rows
         let attentions = try rigs.map { try $0.attention(from: from) }

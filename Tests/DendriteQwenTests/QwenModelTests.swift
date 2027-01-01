@@ -1,4 +1,5 @@
 import Accelerate
+import DendriteTestSupport
 import Foundation
 import Metal
 import Testing
@@ -139,8 +140,8 @@ private func eventually(_ condition: () -> Bool) -> Bool {
 
     /// A pair nobody tried is refused by name, before anything runs.
     @Test func refusesUntriedHeadCounts() throws {
-        func refuses(_ key: String, expected: Int, found: Int, _ integers: [String: Int]) throws {
-            try self.refuses(QwenError.unsupportedValue(key: "qwen35.\(key)", expected: expected, found: found)) {
+        func refuses(_ key: String, expected: Int, found: Int, tried: [Int] = [], _ integers: [String: Int]) throws {
+            try self.refuses(QwenError.unsupportedValue(key: "qwen35.\(key)", expected: expected, found: found, tried: tried)) {
                 $0.integers.merge(integers) { $1 }
             }
         }
@@ -148,12 +149,12 @@ private func eventually(_ condition: () -> Bool) -> Bool {
                     ["attention.head_count": 24, "ssm.time_step_rank": 32])
         try refuses("ssm.time_step_rank", expected: 32, found: 48,
                     ["attention.head_count": 16, "ssm.time_step_rank": 48])
-        try refuses("attention.head_count", expected: 24, found: 32,
+        try refuses("attention.head_count", expected: 24, found: 32, tried: [16, 24],
                     ["attention.head_count": 32, "ssm.time_step_rank": 64])
         try refuses("ssm.inner_size", expected: 6144, found: 4096, ["ssm.inner_size": 4096])
         try refuses("ssm.inner_size", expected: 4096, found: 6144,
                     ["attention.head_count": 16, "ssm.time_step_rank": 32, "ssm.inner_size": 6144])
-        let message = "\(QwenError.unsupportedValue(key: "qwen35.attention.head_count", expected: 24, found: 32))"
+        let message = "\(QwenError.unsupportedValue(key: "qwen35.attention.head_count", expected: 24, found: 32, tried: [16, 24]))"
         #expect(message.contains("qwen35.attention.head_count is 32") && message.contains("16 or 24"), "\(message)")
     }
 
@@ -398,17 +399,15 @@ private func eventually(_ condition: () -> Bool) -> Bool {
         try refuses(wrong("token_embd.weight", [width, 0], [32, vocabulary])) {
             $0.add("token_embd.weight", [32, vocabulary], -1...1)
         }
-        try refuses(DeltaNetLayerError.wrongShape(tensor: "blk.0.ssm_out.weight", expected: [6144, width],
-                                                  found: [6144, 32])) {
+        try refuses(wrong("blk.0.ssm_out.weight", [6144, width], [6144, 32])) {
             $0.add("blk.0.ssm_out.weight", [6144, 32], -1...1)
         }
-        try refuses(DeltaNetError.badTensor("blk.1.ssm_a")) { $0.add("blk.1.ssm_a", [47], -1...1) }
-        try refuses(AttentionLayerError.wrongShape(tensor: "blk.2.attn_q.weight", expected: [width, 12288],
-                                                   found: [width, 6144])) {
+        try refuses(wrong("blk.1.ssm_a", [48], [47])) { $0.add("blk.1.ssm_a", [47], -1...1) }
+        try refuses(wrong("blk.2.attn_q.weight", [width, 12288], [width, 6144])) {
             $0.add("blk.2.attn_q.weight", [width, 6144], -1...1)
         }
         try refuses(GGUFError.missingTensor("blk.2.attn_v.weight")) { $0.tensors["blk.2.attn_v.weight"] = nil }
-        try refuses(QwenError.unsupportedValue(key: "qwen35.attention.head_count", expected: 24, found: 12)) {
+        try refuses(QwenError.unsupportedValue(key: "qwen35.attention.head_count", expected: 24, found: 12, tried: [16, 24])) {
             $0.integers["attention.head_count"] = 12
         }
         try refuses(QwenError.missingValue("qwen35.embedding_length")) { $0.integers["embedding_length"] = nil }
@@ -461,10 +460,8 @@ private func eventually(_ condition: () -> Bool) -> Bool {
     /// Metal is given the layers' tensors and the output table, not the rest of the file: not the embedding, whose rows
     /// are copied out as they are needed, and not the layer that guesses, which nothing here runs.
     @Test func metalHoldsOnlyTheTensorsTheGPUReads() throws {
-        var guessing = tiny
-        guessing.integers["block_count"] = 4
-        guessing.integers["nextn_predict_layers"] = 1
-        guessing.add("blk.3.nextn.eh_proj.weight", [1024, 1024], -1...1)
+        // The same seed, so the same three layers and tables.
+        let guessing = TinyModel(seed: 11, guessing: true)
         let file = try guessing.open()
         let model = try QwenModel(gpu: gpu, file: file, contextTokens: 64)
         let read = file.tensors.values.filter { $0.name.hasPrefix("blk.") && !$0.name.hasPrefix("blk.3.") }
@@ -627,7 +624,7 @@ private func eventually(_ condition: () -> Bool) -> Bool {
         let picks: [Int32] = [19, 0, 7]
         let output = try gpu.buffer(bytes: picks.count * width * 4)
         _ = try CommandStream(gpu: gpu).run { e in
-            embedding.encode(e, tokens: picks, output: output)
+            try embedding.encode(e, tokens: picks, output: output)
         }
         let table: [Float] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
         var expected: [Float] = []
@@ -711,7 +708,7 @@ private func eventually(_ condition: () -> Bool) -> Bool {
         let picks: [Int32] = [19, 0, 7]
         let output = try gpu.buffer(bytes: picks.count * width * 4)
         _ = try CommandStream(gpu: gpu).run { e in
-            embedding.encode(e, tokens: picks, output: output)
+            try embedding.encode(e, tokens: picks, output: output)
         }
         let expected = picks.flatMap { values[Int($0) * width..<(Int($0) + 1) * width] }
         let start = output.contents().bindMemory(to: Float.self, capacity: expected.count)
@@ -772,7 +769,7 @@ private func eventually(_ condition: () -> Bool) -> Bool {
     /// 64-bit metadata that would overflow or ask for absurd memory is refused, not trapped on.
     @Test(arguments: [Int64.min, -1, 3, Int64.max])
     func refusesABadCountOfGuessingLayers(count: Int64) throws {
-        try refuses(QwenError.badSettings("the file's layer counts are not usable")) {
+        try refuses(QwenError.unusableFile("its layer counts are not usable")) {
             $0.wideIntegers["nextn_predict_layers"] = count
         }
     }
@@ -811,10 +808,10 @@ private func eventually(_ condition: () -> Bool) -> Bool {
     @Test func aNormOfTheWrongTypeSaysSo() throws {
         let width = TinyModel.width
         let half = TinyModel.Tensor(shape: [width], type: .f16, data: Data(count: width * 2))
-        try refuses(DeltaNetLayerError.wrongType(tensor: "blk.0.attn_norm.weight", type: .f16)) {
+        try refuses(QwenError.unsupportedType(tensor: "blk.0.attn_norm.weight", type: .f16)) {
             $0.tensors["blk.0.attn_norm.weight"] = half
         }
-        try refuses(AttentionLayerError.wrongType(tensor: "blk.2.attn_norm.weight", type: .f16)) {
+        try refuses(QwenError.unsupportedType(tensor: "blk.2.attn_norm.weight", type: .f16)) {
             $0.tensors["blk.2.attn_norm.weight"] = half
         }
     }

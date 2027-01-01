@@ -28,6 +28,22 @@ enum CompareLimits {
 let textReadings = [".512", ".1"]
 let greedyReadings = ["written", "replayed"]
 
+/// Which of those readings a pick is judged by, as places in the two lists above; the others are only reported.
+struct Deciding: Equatable {
+    let texts, greedy: [Int]
+
+    init(texts: [Int], greedy: [Int]) {
+        self.texts = texts
+        self.greedy = greedy
+    }
+
+    /// The Qwen3.5 and 3.8 files take a pick of either reading. All others take the exact one alone: the text read one
+    /// token at a time, and the greedy text as llama.cpp wrote it so.
+    init(architecture: String) {
+        self = architecture == "qwen35" ? Deciding(texts: [0, 1], greedy: [0, 1]) : Deciding(texts: [1], greedy: [0])
+    }
+}
+
 struct ScoredToken: Equatable {
     let id: Int
     let score: Float
@@ -110,6 +126,13 @@ struct TextCase {
     let ours: OurReading
     let batched: ReferenceReading
     let single: ReferenceReading
+
+    /// The positions from `first` on by themselves.
+    func from(_ first: Int) -> TextCase {
+        TextCase(name: name, ours: OurReading(rows: Array(ours.rows.dropFirst(first)),
+                                              logProbabilities: Array(ours.logProbabilities.dropFirst(first))),
+                 batched: batched.from(first), single: single.from(first))
+    }
 }
 
 /// A position where our pick is not the pick of both readings. The arrays with one entry to a reading are in the order
@@ -133,9 +156,9 @@ struct PickDifference {
     var smallestGap: Double { gaps.compactMap { $0 }.min() ?? .infinity }
 }
 
-/// `token` is our pick; without it, the best of our scores.
+/// `token` is our pick; without it, the best of our scores. Only the readings in `deciding` can accept it.
 func pickDifference(_ text: String, _ position: Int, _ ours: PositionRow, _ readings: [[ScoredToken]],
-                    token: Int? = nil) throws -> PickDifference? {
+                    token: Int? = nil, deciding: [Int] = [0, 1]) throws -> PickDifference? {
     guard let id = token ?? ours.top.first?.id else { throw ProofFailure("\(text) \(position): no scores of ours") }
     let best = try readings.map { list in
         guard let first = list.first else { throw ProofFailure("\(text) \(position): a reading lists no token") }
@@ -150,7 +173,7 @@ func pickDifference(_ text: String, _ position: Int, _ ours: PositionRow, _ read
         guard let score = ours.scores[id] else { throw ProofFailure("\(text) \(position): our score of token \(id) is missing") }
         return score
     }
-    let accepted = best.contains { $0.id == id } || gaps.contains { ($0 ?? .infinity) < CompareLimits.nearTie }
+    let accepted = deciding.contains { best[$0].id == id || (gaps[$0] ?? .infinity) < CompareLimits.nearTie }
     return PickDifference(text: text, position: position, ourToken: id, picks: best.map(\.id), ourScores: ourScores,
                           theirScoresOfOurs: theirs, theirScoresOfPicks: best.map(\.score), gaps: gaps, accepted: accepted)
 }
@@ -215,7 +238,7 @@ struct StepJudgement {
 private func mean(_ values: [Double]) -> Double { values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count) }
 
 /// One step size: every text at every position.
-func judgeStep(_ texts: [TextCase]) throws -> StepJudgement {
+func judgeStep(_ texts: [TextCase], deciding: [Int] = [0, 1]) throws -> StepJudgement {
     var differences: [PickDifference] = []
     var spreads: [ScoreDifferences] = []
     var means: [MeanLogProbabilities] = []
@@ -236,7 +259,7 @@ func judgeStep(_ texts: [TextCase]) throws -> StepJudgement {
         var batched: [Double] = [], single: [Double] = [], llama: [Double] = []
         for position in 0..<count {
             let ours = text.ours.rows[position], first = text.batched.top[position], second = text.single.top[position]
-            let difference = try pickDifference(text.name, position, ours, [first, second])
+            let difference = try pickDifference(text.name, position, ours, [first, second], deciding: deciding)
             if let difference { differences.append(difference) }
             let pick = ours.top[0].id
             if ours.gpuPick != pick { wrong += 1 }
@@ -266,8 +289,8 @@ func judgeStep(_ texts: [TextCase]) throws -> StepJudgement {
 
     let shares = equal.map { Double($0) / Double(positions) }
     var failures = wrongPicks(wrong)
-    for (reading, share) in zip(textReadings, shares) where !(share >= CompareLimits.equalShare) {
-        failures.append(String(format: "equal picks against %@: %.2f %%", reading, share * 100))
+    for index in deciding where !(shares[index] >= CompareLimits.equalShare) {
+        failures.append(String(format: "equal picks against %@: %.2f %%", textReadings[index], shares[index] * 100))
     }
     let unaccepted = differences.filter { !$0.accepted }.count
     if unaccepted > 0 { failures.append("\(unaccepted) different picks that are not accepted") }
@@ -277,6 +300,83 @@ func judgeStep(_ texts: [TextCase]) throws -> StepJudgement {
     }
     return StepJudgement(positions: positions, equalShares: shares, differences: differences, scoreDifferences: spreads,
                          logProbabilities: means, failures: failures)
+}
+
+// MARK: - The long text
+
+/// One reading of the long text: its step, the rows of the first step where that differs, and the first position that is
+/// scored.
+struct LongReading: Equatable {
+    let step: Int
+    let firstStep: Int?
+    let from: Int
+}
+
+/// Every step size over the long text, the single one only over its later part: from `judgeFrom` where it is given, else
+/// over the last positions. With `firstStep` the largest step is read once more, beginning with a step of that size, so
+/// that the steps after it lie across the positions the plain reading starts at.
+func longReadings(count: Int, judgeFrom: Int?, firstStep: Int?) throws -> [LongReading] {
+    // Later, too few positions would be read one token at a time, and a mean log-probability over them would say little.
+    let latest = count - CompareLimits.longSinglePositions
+    if let judgeFrom, judgeFrom < 1 || judgeFrom > latest {
+        throw ProofFailure("--judge-from takes a position of the text from 1 to \(latest), so that the last "
+            + "\(CompareLimits.longSinglePositions) are judged")
+    }
+    let largest = CompareLimits.steps.max() ?? 1
+    if let firstStep, !(1...largest).contains(firstStep) {
+        throw ProofFailure("--first-step takes numbers from 1 to \(largest)")
+    }
+    let readings = CompareLimits.steps.map {
+        LongReading(step: $0, firstStep: nil,
+                    from: $0 == 1 ? judgeFrom ?? max(0, count - CompareLimits.longSinglePositions) : 0)
+    }
+    return readings + (firstStep.map { [LongReading(step: largest, firstStep: $0, from: 0)] } ?? [])
+}
+
+/// The scored steps of a reading: the first of `firstStep` rows where that is given, then `step` at a time.
+func stepRanges(count: Int, from: Int, step: Int, firstStep: Int?) -> [Range<Int>] {
+    var ranges: [Range<Int>] = []
+    var start = from
+    while start < count {
+        let end = min(start + (ranges.isEmpty ? firstStep ?? step : step), count)
+        ranges.append(start..<end)
+        start = end
+    }
+    return ranges
+}
+
+// MARK: - Prompts
+
+/// Gives `prompt` to the model in steps it takes, and answers with what the last of them gave.
+func readPrompt<Result>(_ prompt: [Int32], maxRows: Int, step: ([Int32], _ last: Bool) throws -> Result) throws -> Result {
+    var start = 0
+    while prompt.count - start > maxRows {
+        _ = try step(Array(prompt[start..<start + maxRows]), false)
+        start += maxRows
+    }
+    return try step(Array(prompt[start...]), true)
+}
+
+/// Room for every reference text, and for each prompt with what is written after it; never less than the Qwen3.5 files'
+/// references have always had.
+func compareContext(prompts: [Int], texts: [Int]) -> Int {
+    max(600, texts.max() ?? 0, (prompts.max() ?? 0) + CompareLimits.greedyTokens)
+}
+
+/// The plain files are judged by the reading of one token at a time alone, so a file of that name must be one.
+func requireOneTokenReading(_ tokensPerDecode: Int?, in file: String, architecture: String) throws {
+    guard architecture != "qwen35", tokensPerDecode != 1 else { return }
+    throw ProofFailure("\(file): read \(tokensPerDecode.map(String.init) ?? "an unknown number of") tokens at a time, not 1")
+}
+
+// MARK: - Start tokens
+
+/// Where the vocabulary wants a start token, a reference begins with exactly one.
+func requireStart(_ tokens: [Int32], _ start: Int32?, of name: String) throws {
+    guard let start else { return }
+    guard tokens.first == start, tokens.filter({ $0 == start }).count == 1 else {
+        throw ProofFailure("\(name): the tokens do not begin with exactly one start token (\(start))")
+    }
 }
 
 // MARK: - Greedy
@@ -297,7 +397,8 @@ struct GreedyJudgement {
 
 /// `rows[i]` is what we made of the prompt and llama.cpp's first `i` written tokens. Up to the first difference those are
 /// our own tokens too, so these rows also say what we would have written.
-func judgeGreedy(_ name: String, _ rows: [PositionRow], _ reference: GreedyReference) throws -> GreedyJudgement {
+func judgeGreedy(_ name: String, _ rows: [PositionRow], _ reference: GreedyReference,
+                 deciding: [Int] = [0, 1]) throws -> GreedyJudgement {
     let count = reference.written.count
     guard count > 0, rows.count == count, reference.top.count == count, reference.replayedTop.count == count else {
         throw ProofFailure("greedy \(name): \(rows.count) rows of ours for \(count) written tokens")
@@ -308,7 +409,9 @@ func judgeGreedy(_ name: String, _ rows: [PositionRow], _ reference: GreedyRefer
             throw ProofFailure("greedy \(name) \(position): the written token is not the listed pick")
         }
         let lists = [reference.top[position], reference.replayedTop[position]]
-        if let difference = try pickDifference(name, position, rows[position], lists) { differences.append(difference) }
+        if let difference = try pickDifference(name, position, rows[position], lists, deciding: deciding) {
+            differences.append(difference)
+        }
     }
     let unaccepted = differences.filter { !$0.accepted }.count
     var failures = wrongPicks(rows.filter { $0.gpuPick != $0.top.first?.id }.count).map { "greedy \(name), fed: \($0)" }
@@ -329,7 +432,8 @@ struct FreeJudgement {
 }
 
 /// `rows[i]` is what we made of the prompt and our own first `i` written tokens.
-func judgeFree(_ name: String, _ rows: [PositionRow], _ reference: GreedyReference, endOfText: Set<Int>) throws -> FreeJudgement {
+func judgeFree(_ name: String, _ rows: [PositionRow], _ reference: GreedyReference, endOfText: Set<Int>,
+               deciding: [Int] = [0, 1]) throws -> FreeJudgement {
     let count = reference.written.count
     guard count > 0, reference.top.count == count, reference.replayedTop.count == count else {
         throw ProofFailure("greedy \(name): the reference lists do not fit its \(count) written tokens")
@@ -342,7 +446,7 @@ func judgeFree(_ name: String, _ rows: [PositionRow], _ reference: GreedyReferen
     var first: PickDifference?
     if let position = zip(written, reference.written).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset {
         first = try pickDifference(name, position, rows[position], [reference.top[position], reference.replayedTop[position]],
-                                   token: written[position])
+                                   token: written[position], deciding: deciding)
     }
     var failures = wrongPicks(rows.filter { $0.gpuPick != $0.top.first?.id }.count).map { "greedy \(name), free: \($0)" }
     if let first, !first.accepted { failures.append("greedy \(name), free: the first difference is not accepted") }

@@ -342,7 +342,7 @@ private struct Probe {
     init(gpu: GPU) throws {
         self.gpu = gpu
         stream = try CommandStream(gpu: gpu)
-        library = try KernelLibrary(gpu: gpu, sources: ["probe.metal"], bundle: KernelLibrary.metalKernels)
+        library = try KernelLibrary(gpu: gpu, sources: ["probe.metal"], bundle: KernelLibrary.metalKernels())
         sums = try gpu.buffer(bytes: 1024 * 6144 * 4)
     }
 

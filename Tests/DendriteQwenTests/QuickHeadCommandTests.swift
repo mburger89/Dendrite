@@ -1,3 +1,4 @@
+import DendriteTestSupport
 import Foundation
 import Testing
 @testable import dendrite_proof

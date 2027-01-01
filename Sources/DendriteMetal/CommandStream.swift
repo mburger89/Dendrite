@@ -24,7 +24,7 @@ public final class CommandStream {
         try self.init(gpu: gpu) { status, error in try CommandStream.check(status, error: error) }
     }
 
-    init(gpu: GPU, check: @escaping (MTLCommandBufferStatus, (any Error)?) throws -> Void) throws(GPUError) {
+    package init(gpu: GPU, check: @escaping (MTLCommandBufferStatus, (any Error)?) throws -> Void) throws(GPUError) {
         self.check = check
         guard let queue = gpu.device.makeCommandQueue() else { throw .noCommandQueue }
         self.queue = queue

@@ -162,6 +162,48 @@ that differ. The near-tie limit is 1e-3. On single texts the mean log-probabilit
 | `reference-9b-q8-mtp` | 1 | 7.5e-05 to 2.5e-04 | 0 | 3.2e-04 / 1.4e-03 / 7.1e-03 | -1.474880 / -1.474812 | 1 of 900 |
 | `reference-4b-q4` | 18 | 1.5e-04 to 8.3e-03 | 6 (up to 2.1e-03) | 2.6e-03 / 1.6e-02 / 1.2e-01 | -1.673837 / -1.674885 | 3 of 900 |
 
+## The four files of the plain layer
+
+`../reference-devstral-q4`, `../reference-llama8b-q4`, `../reference-qwen3-8b-q4` and `../reference-coder7b-q4` hold
+llama.cpp's answers for Devstral Small 2 24B, Llama 3.1 8B Instruct, Qwen3 8B and Qwen2.5 Coder 7B, all Q4_K_M. Each
+folder has texts, prompts and ids of its own: the four vocabularies differ, and nothing is taken from this folder (both
+`dendrite-check` and `dendrite-proof compare` refuse that for another architecture or vocabulary).
+
+- The texts are this folder's, made longer at the end, and cut to 500 tokens in each vocabulary.
+- Where the vocabulary adds a start token (Llama and Devstral) every text and prompt in `tokens.json` begins with exactly
+  one, which is one of the 500; `start` in `tokens.json` says which.
+- The greedy prompts are in the chat format of each file's own template (`ChatFormat` in `DendriteSpeed`).
+- The greedy texts read the prompt one token at a time too, and what llama.cpp wrote so (`top`) decides; `replayedTop`,
+  the same positions read again in batches of 512, is only reported.
+- Of the two readings of the texts the one of one token at a time (`<name>.1.json`) decides alone, for the reason given
+  under "What judges which file". The batched one is only reported.
+
+```
+check() { Tools/Check/.build/release/dendrite-check "$@"; }
+M=/path/to/the/model/file
+D=Tests/Fixtures/reference-<short name>
+
+check reference-tokens --model $M --dir $D
+check largest          --model $M --dir $D                    # the largest input of every matrix
+check reference        --model $M --dir $D --parts 512,1
+check reference        --model $M --dir $D --parts greedy     # --names code,story shares the prompts among runs
+check reference-summary --dir $D
+check copy-reference   --model $M --dir $D --prompts Tests/Fixtures/copy-prompts.json
+```
+
+`../copy-prompts.json` holds eight requests to change a given code or text, for timing copying, and four more of the same
+kinds for tuning it. `copy-replies.json` is llama.cpp's greedy reply to each, in the format of `greedy.json`, with
+`copied`: the share of the reply's tokens that lie in a stretch of 8 or more tokens which the prompt holds too.
+
+`../reference-long-devstral` holds a made-up text of 9,000 tokens, past position 8,192 where Devstral starts to scale its
+queries, with llama.cpp's readings at 512 and at one token a step, read in a context of 9,216:
+
+```
+check reference-tokens --model M --dir L --long 9000
+check reference        --model M --dir L --parts 512,1 --texts long
+dendrite-proof compare --long L --judge-from 8192 --first-step 256
+```
+
 ## A long text
 
 `../reference-long` holds a made-up text of 3,200 tokens (prose, code, German, data) and its ids, to compare the answers
@@ -175,3 +217,5 @@ dendrite-proof compare          --long L
 ```
 
 `compare --long` reads all of it in steps of 512 and 8 and the last 200 positions one at a time, by the same limits.
+`--judge-from P` also judges the positions from `P` on by themselves, and reads one at a time from there on;
+`--first-step N` reads in steps of 512 once more, beginning with a step of `N`.

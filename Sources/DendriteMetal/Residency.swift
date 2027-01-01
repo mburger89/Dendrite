@@ -7,6 +7,13 @@ package protocol ResidencyRequests: Sendable {
     func end()
 }
 
+/// What a test keeps of a residency set, or of a buffer on one, without keeping it alive.
+package struct Resident {
+    package private(set) weak var object: AnyObject?
+    /// A buffer's length; 0 for a set.
+    package let bytes: Int
+}
+
 /// A residency set on a stream's queue with all that a model works with, kept there for a while after the load and after
 /// each step (see `KeepAlive`). The commands of a step keep it themselves.
 @available(macOS 15, *)
@@ -37,6 +44,8 @@ public final class Residency {
         let made = try gpu.device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
         for buffer in allocations { made.addAllocation(buffer) }
         made.commit()
+        gpu.residents?.append(Resident(object: made, bytes: 0))
+        gpu.residents? += allocations.map { Resident(object: $0, bytes: $0.length) }
         let box = SetBox(set: made)
         self.box = box
         self.stream = stream

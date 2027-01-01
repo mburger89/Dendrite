@@ -22,25 +22,40 @@ public final class KeepAlive: Sendable {
     private let underPressure: @Sendable () -> Bool
     private let renew, release: @Sendable () -> Void
     private let state: OSAllocatedUnfairLock<State>
+    /// The handlers of both sources run on it.
+    private let queue: DispatchQueue
     private let timer: any DispatchSourceTimer
     private let pressureSource: any DispatchSourceMemoryPressure
 
     /// `renew` and `release` are called under one lock, never both at once and never after `stop()` has returned, so
     /// they need no lock of their own. `release` gives the memory back; it is never called while a step runs.
     /// `underPressure` says how things are now.
-    public init(interval: TimeInterval = 0.5, limit: TimeInterval = 180,
-                underPressure: @escaping @Sendable () -> Bool = { KeepAlive.systemIsUnderPressure() },
-                renew: @escaping @Sendable () -> Void, release: @escaping @Sendable () -> Void) {
+    public convenience init(interval: TimeInterval = 0.5, limit: TimeInterval = 180,
+                            underPressure: @escaping @Sendable () -> Bool = { KeepAlive.systemIsUnderPressure() },
+                            renew: @escaping @Sendable () -> Void, release: @escaping @Sendable () -> Void) {
+        self.init(interval: interval, limit: limit, underPressure: underPressure, renew: renew, release: release,
+                  afterTick: {})
+    }
+
+    /// `afterTick` is for a test: it is called on the timer's queue when a tick has done its work and still holds
+    /// this object.
+    init(interval: TimeInterval, limit: TimeInterval, underPressure: @escaping @Sendable () -> Bool,
+         renew: @escaping @Sendable () -> Void, release: @escaping @Sendable () -> Void,
+         afterTick: @escaping @Sendable () -> Void) {
         self.interval = interval
         self.underPressure = underPressure
         self.renew = renew
         self.release = release
         state = OSAllocatedUnfairLock(initialState: State(limit: limit))
-        let queue = DispatchQueue(label: "dendrite.keep-alive", qos: .userInitiated)
+        queue = DispatchQueue(label: "dendrite.keep-alive", qos: .userInitiated)
         timer = DispatchSource.makeTimerSource(queue: queue)
         pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
         // Neither handler holds on to this object, so that it goes when its owner lets go.
-        timer.setEventHandler { [weak self] in self?.tick() }
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            tick()
+            afterTick()
+        }
         // The source merges events that it could not deliver yet, so how things are now is asked, not read from them.
         pressureSource.setEventHandler { [weak self] in self?.memoryPressureChanged() }
         timer.schedule(deadline: .distantFuture)
@@ -115,14 +130,23 @@ public final class KeepAlive: Sendable {
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .nanoseconds(Int(interval * 1e8)))
     }
 
-    /// No call of `renew` or `release` runs after this has returned.
+    /// No call of `renew` or `release` runs after this has returned, and no tick holds this object any more, so that
+    /// what `renew` and `release` hold goes with it.
+    ///
+    /// Not to be called from `renew`, `release` or `underPressure`: it would wait for itself. An owner whose `deinit`
+    /// calls this therefore must not be held by those closures, or its last reference could go on the timer's queue.
+    /// `Residency` hands them its set only.
     public func stop() {
+        dispatchPrecondition(condition: .notOnQueue(queue))
         state.withLock { state in
             state.stopped = true
             state.idleSince = nil
         }
         timer.cancel()
         pressureSource.cancel()
+        // A handler that was running when its source was cancelled runs on to its end. No lock is held while waiting
+        // for it, as it may take the lock.
+        queue.sync {}
     }
 
     /// Stops renewing and gives the memory back, if there is something to give back.

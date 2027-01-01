@@ -1,3 +1,5 @@
+import Foundation
+
 /// Made-up requests of different kinds, each asking for a long reply, for every measurement with guessing: `rounds` and
 /// both sides of the whole-reply comparison. The first ten are dendrite-check's.
 public struct ReplyPrompt: Sendable {
@@ -6,10 +8,42 @@ public struct ReplyPrompt: Sendable {
     let user: String
     public var thinking = false
 
+    public init(kind: String, system: String?, user: String, thinking: Bool = false) {
+        self.kind = kind
+        self.system = system
+        self.user = user
+        self.thinking = thinking
+    }
+
     /// Qwen3.8's chat format, as its own template writes it.
     public var chat: String {
         let head = system.map { "<|im_start|>system\n\($0)<|im_end|>\n" } ?? ""
         return head + "<|im_start|>user\n\(user)<|im_end|>\n<|im_start|>assistant\n<think>\n" + (thinking ? "" : "\n</think>\n\n")
+    }
+
+    /// The prompt in a family's format, without the start token: whoever encodes it adds that once.
+    public func chat(for format: ChatFormat) -> String {
+        let reply = "<|im_start|>assistant\n"
+        switch format {
+        case .qwen35:
+            return chat
+        case .qwen3:
+            return qwenTurns(system) + reply + "<think>\n\n</think>\n\n"
+        case .qwen25:
+            return qwenTurns(system ?? qwen25SystemText) + reply
+        case .llama31:
+            func trimmed(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            func header(_ role: String) -> String { "<|start_header_id|>\(role)<|end_header_id|>\n\n" }
+            return header("system") + "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n"
+                + trimmed(system ?? "") + "<|eot_id|>" + header("user") + trimmed(user) + "<|eot_id|>" + header("assistant")
+        case .mistral:
+            return "[SYSTEM_PROMPT]\(system ?? mistralSystemText)[/SYSTEM_PROMPT][INST]\(user)[/INST]"
+        }
+    }
+
+    private func qwenTurns(_ system: String?) -> String {
+        let head = system.map { "<|im_start|>system\n\($0)<|im_end|>\n" } ?? ""
+        return head + "<|im_start|>user\n\(user)<|im_end|>\n"
     }
 
     public static let all = [

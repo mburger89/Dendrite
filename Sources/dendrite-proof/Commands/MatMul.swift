@@ -10,12 +10,14 @@ enum MatMulCommand: ProofCommand {
     static let name = "matmul"
     static let usage = """
     matmul --tensor NAME | --all   [--rows N] [--path row|acceleratorFew|accelerator] [--copies MB] [--mapped]
-           [--model PATH (default: $DENDRITE_MODEL)]
+           [--simdgroups 3,8,...] [--model PATH (default: $DENDRITE_MODEL)]
       --mapped multiplies by the file's mapping, one copy only, so it cannot be given with --copies. A matrix that fits
       the chip's cache is then timed from the cache, not from memory.
+      --simdgroups times the row path with each of these splits of a row in turn, in place of the table's; a split
+      named twice is timed twice. --all is for Qwen3.5 files, --tensor for any.
     """
 
-    static let valueOptions: Set<String> = ["--tensor", "--rows", "--path", "--copies", "--model"]
+    static let valueOptions: Set<String> = ["--tensor", "--rows", "--path", "--copies", "--model", "--simdgroups"]
     static let flags: Set<String> = ["--all", "--mapped"]
 
     static func run(_ arguments: [String]) throws {
@@ -26,6 +28,7 @@ enum MatMulCommand: ProofCommand {
             throw ProofFailure("no model: give --model or set DENDRITE_MODEL")
         }
         let file = try GGUFFile(url: URL(fileURLWithPath: path))
+        if try option("tensor", in: arguments) == nil || arguments.contains("--all") { try requireQwen35(file, for: name) }
         let rows = try option("rows", in: arguments).map { try number($0, "--rows") } ?? 1
         let chosen = try option("path", in: arguments).map {
             guard let path = MatMulPath(rawValue: $0) else { throw ProofFailure("--path takes row, acceleratorFew or accelerator") }
@@ -33,7 +36,11 @@ enum MatMulCommand: ProofCommand {
         }
         let megabytes = try option("copies", in: arguments).map { try number($0, "--copies") } ?? 256
         let gpu = try GPU()
-        let matmul = try MatMul(gpu: gpu)
+        let splits: [Int?] = try option("simdgroups", in: arguments)?.split(separator: ",").map {
+            try number(String($0), "--simdgroups")
+        } ?? [nil]
+        if splits != [nil], chosen != .row { throw ProofFailure("--simdgroups goes with --path row") }
+        let matmuls = try splits.map { try MatMul(gpu: gpu, rowSimdgroups: $0) }
         let stream = try CommandStream(gpu: gpu)
 
         let names: [String]
@@ -61,23 +68,26 @@ enum MatMulCommand: ProofCommand {
                 for i in 0..<rows * w.inputs { x[i] = Float.random(in: -1...1, using: &random) }
                 let output = try gpu.buffer(bytes: rows * w.outputs * 4)
 
-                var next = 0
-                let timed = try TimedRuns.measure { repeats in
-                    try stream.run { e in
-                        for _ in 0..<repeats {
-                            try matmul.encode(e, weights[next % copies], input: input, inputOffset: 0, output: output,
-                                              outputOffset: 0, rows: rows, path: chosen)
-                            next += 1
+                for (split, matmul) in zip(splits, matmuls) {
+                    var next = 0
+                    let timed = try TimedRuns.measure { repeats in
+                        try stream.run { e in
+                            for _ in 0..<repeats {
+                                try matmul.encode(e, weights[next % copies], input: input, inputOffset: 0, output: output,
+                                                  outputOffset: 0, rows: rows, path: chosen)
+                                next += 1
+                            }
                         }
                     }
+                    let shared = try split.map { _ in ",\"simdgroups\":\(try matmul.rowSplit(w))" } ?? ""
+                    let line = timed.jsonLine(piece: "matmul:\(name)", rows: rows, depth: 0)
+                    let used = (chosen ?? matmul.fastestPath(rows: rows)).rawValue
+                    // Bytes per millisecond over a million is GB/s.
+                    let wall = Double(w.byteCount) / timed.wall.medianMs / 1e6
+                    let device = Double(w.byteCount) / timed.gpu.medianMs / 1e6
+                    print(line.dropLast() + shared + ",\"path\":\"\(used)\",\"copies\":\(copies),\"weightBytes\":\(w.byteCount),"
+                          + String(format: "\"gbPerS\":%.1f,\"gpuGbPerS\":%.1f}", wall, device))
                 }
-                let line = timed.jsonLine(piece: "matmul:\(name)", rows: rows, depth: 0)
-                let used = (chosen ?? matmul.fastestPath(rows: rows)).rawValue
-                // Bytes per millisecond over a million is GB/s.
-                let wall = Double(w.byteCount) / timed.wall.medianMs / 1e6
-                let device = Double(w.byteCount) / timed.gpu.medianMs / 1e6
-                print(line.dropLast() + ",\"path\":\"\(used)\",\"copies\":\(copies),\"weightBytes\":\(w.byteCount),"
-                      + String(format: "\"gbPerS\":%.1f,\"gpuGbPerS\":%.1f}", wall, device))
             }
         }
     }

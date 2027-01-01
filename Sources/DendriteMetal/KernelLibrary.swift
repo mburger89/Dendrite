@@ -4,7 +4,9 @@ import Metal
 /// Kernels compiled when the program runs, and the pipelines made from them.
 public final class KernelLibrary {
     /// Where this target's own kernel files are.
-    public static var metalKernels: Bundle { .module }
+    public static func metalKernels() throws(GPUError) -> Bundle {
+        try KernelFolder.bundle(ofTarget: "DendriteMetal")
+    }
 
     private let device: any MTLDevice
     private let library: any MTLLibrary
@@ -29,6 +31,7 @@ public final class KernelLibrary {
             text += source + "\n"
         }
         try self.init(gpu: gpu, text: text, languageVersion: languageVersion, macros: macros)
+        gpu.noteCompiled(sources)
     }
 
     /// `macros` are preprocessor definitions, for sizes that the compiler has to see as constants. A library holds

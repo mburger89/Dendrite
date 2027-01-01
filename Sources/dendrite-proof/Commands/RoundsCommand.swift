@@ -44,6 +44,7 @@ enum Rounds: ProofCommand {
         let chosen = try chosenPrompts(option("prompts", in: arguments), of: all.count).map { all[$0] }
 
         let file = try GGUFFile(url: URL(filePath: path))
+        try requireQwen35(file, for: name)
         let tokenizer = try Tokenizer(file: file)
         // One model for both: a plain reply is one whose writer makes no guesses.
         let model = try QwenModel(gpu: GPU(), file: file, contextTokens: contextTokens, guessing: head)

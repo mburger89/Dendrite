@@ -1,4 +1,4 @@
-// The accelerator path for few rows (1 to 16). Compiled after unpack.h.metal.
+// The accelerator path for few rows (1 to 16). Compiled after unpack.h.metal and large_inputs.h.metal.
 //
 // A first pass writes the activations once as halves, in the order the threads hold their weights in. Then one
 // threadgroup makes a tile of 16 outputs for all rows. Its simdgroups take the inputs in turn, 128 at a time. A thread
@@ -202,9 +202,12 @@ struct few_bf16 {
 // The activations of one step are a `few_k x M` block of halves, `M` rows rounded up to 8 or 16 with zeros. A thread
 // holds its weights in the order b[8j + 4nq + e]: they are the step's inputs 16j + c + e, c being its column group's
 // first column (0, 4, 8 or 12). So the activation at (column 16j + c + e) is the one of the weight at (j, e).
-template <typename Format, int M>
-[[kernel]] void matmul_few_order(device const float *x [[buffer(0)]], device half *ordered [[buffer(1)]],
-                                 constant few_args &args [[buffer(2)]], uint3 at [[thread_position_in_grid]]) {
+//
+// `Large` rows are scaled on the way, by the powers of two that `matmul_few_exponents` wrote down.
+template <typename Format, int M, bool Large>
+__attribute__((always_inline))
+static inline void few_order(device const float *x, device half *ordered, constant few_args &args,
+                             device const uint *exponents, uint3 at) {
     uint quad = at.x, m = at.y, chunk = at.z;
     uint j = quad / 4, f = quad % 4;
     // With 8 rows or fewer, rows 8 to 15 carry what rounding rows 0 to 7 took away.
@@ -212,15 +215,52 @@ template <typename Format, int M>
     uint row = low ? m - 8 : m;
     half4 v = 0;
     if (row < args.rows) {
+        float scale = 1;
+        if constexpr (Large) scale = dnr_scale_down(exponents[row]);
         for (uint e = 0; e < 4; e++) {
             uint from = Format::input(chunk, f, j, e);
             if (from >= args.inputs) continue;
             float exact = x[row * args.inputs + from];
+            if constexpr (Large) exact *= scale;
             v[e] = half(exact);
             if (low) v[e] = half(exact - float(v[e]));
         }
     }
     *reinterpret_cast<device packed_half4 *>(ordered + (chunk * M + m) * few_k + 4 * quad) = v;
+}
+
+template <typename Format, int M>
+[[kernel]] void matmul_few_order(device const float *x [[buffer(0)]], device half *ordered [[buffer(1)]],
+                                 constant few_args &args [[buffer(2)]], uint3 at [[thread_position_in_grid]]) {
+    few_order<Format, M, false>(x, ordered, args, nullptr, at);
+}
+
+template <typename Format, int M>
+[[kernel]] void matmul_few_order_large(device const float *x [[buffer(0)]], device half *ordered [[buffer(1)]],
+                                       constant few_args &args [[buffer(2)]], device const uint *exponents [[buffer(3)]],
+                                       uint3 at [[thread_position_in_grid]]) {
+    few_order<Format, M, true>(x, ordered, args, exponents, at);
+}
+
+// The exponent of each row (see large_inputs.h.metal), one threadgroup per row.
+kernel void matmul_few_exponents(device const float *x [[buffer(0)]], device uint *exponents [[buffer(1)]],
+                                 constant few_args &args [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                                 uint me [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    device const float *from = x + size_t(row) * args.inputs;
+    uint seen = 0;
+    for (uint i = me; i < args.inputs; i += threads) seen = max(seen, dnr_size(from[i]));
+    threadgroup uint parts[8];
+    uint exponent = dnr_row_exponent(seen, parts, sg, sgs, lane);
+    if (me == 0) exponents[row] = exponent;
+}
+
+// The results of the scaled rows back, one threadgroup per row.
+kernel void matmul_few_scale_back(device float *y [[buffer(0)]], device const uint *exponents [[buffer(1)]],
+                                  constant few_args &args [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                                  uint me [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+    dnr_scale_back(y + size_t(row) * args.outputs, args.outputs, exponents[row], me, threads);
 }
 
 // The matrix operation of one step: `M` rows of activations by `few_k` inputs by `few_n` outputs.
@@ -311,6 +351,8 @@ template <typename Format, int M>
 #define FEW_KERNEL(format) \
     template [[host_name("matmul_few_order_" #format)]] [[kernel]] void matmul_few_order<few_##format, 16>( \
         device const float *, device half *, constant few_args &, uint3); \
+    template [[host_name("matmul_few_order_large_" #format)]] [[kernel]] void matmul_few_order_large<few_##format, 16>( \
+        device const float *, device half *, constant few_args &, device const uint *, uint3); \
     template [[host_name("matmul_few_" #format)]] [[kernel]] void matmul_few<few_##format, 16>( \
         device const uchar *, const device half *, device float *, constant few_args &, threadgroup float *, \
         uint, uint, uint, uint, uint);

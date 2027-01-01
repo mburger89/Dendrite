@@ -213,4 +213,28 @@ private func eventually(_ condition: () -> Bool) -> Bool {
         wait(0.1)
         #expect(calls.renewals == renewals)
     }
+
+    /// What `renew` and `release` hold can be let go of as soon as `stop` has returned: a tick that was running then
+    /// has returned too, and no longer holds the object.
+    @Test func stopWaitsUntilARunningTickHasReturned() {
+        final class Held: Sendable {}
+        let running = DispatchSemaphore(value: 0)
+        var held: Held? = Held()
+        weak let gone = held
+        var keepAlive: KeepAlive? = KeepAlive(
+            interval: 0.01, limit: 60, underPressure: { false },
+            renew: { [held] in
+                _ = held
+                running.signal()
+                wait(0.2)
+            },
+            release: {},
+            afterTick: { wait(0.2) })
+        held = nil
+        keepAlive?.stepEnded()
+        running.wait()
+        keepAlive?.stop()
+        keepAlive = nil
+        #expect(gone == nil)
+    }
 }

@@ -24,24 +24,61 @@ final class MatMulAccelerator: MatMulKernel {
     private let device: any MTLDevice
     /// The activations as half. One buffer for every product: dispatches of an encoder run one after another.
     private var halves: (any MTLBuffer)?
+    /// For large inputs: each row's power of two. Reused like the halves.
+    private var exponents: (any MTLBuffer)?
     private var buffersMade = 0
 
     init(gpu: GPU) throws {
         guard #available(macOS 26, *) else { throw MatMulError.needsNewerChip }
         device = gpu.device
-        library = try KernelLibrary(gpu: gpu, sources: ["unpack.h.metal", "matmul_accelerator.metal"],
+        library = try KernelLibrary(gpu: gpu, sources: ["unpack.h.metal", "large_inputs.h.metal",
+                                                    "matmul_accelerator.metal"],
                                     bundle: MatMul.kernels, languageVersion: .version4_0)
     }
 
     var made: Int { library.pipelineCount + buffersMade }
 
-    var ownBuffers: [any MTLBuffer] { halves.map { [$0] } ?? [] }
+    var ownBuffers: [any MTLBuffer] { [halves, exponents].compactMap { $0 } }
 
-    func prepare(_ w: WeightMatrix, maxRows: Int) throws {
+    private static func halvesBytes(values: Int) -> Int { values * 2 }
+    private static func exponentBytes(rows: Int) -> Int { rows * 4 }
+
+    static func scratchBytes(inputs: Int, maxRows: Int, largeInputs: Bool) -> Int {
+        halvesBytes(values: maxRows * inputs) + (largeInputs ? exponentBytes(rows: maxRows) : 0)
+    }
+
+    func prepare(_ w: WeightMatrix, maxRows: Int, largeInputs: Bool) throws {
         _ = try converter()
         // One row count of each tile.
         for rows in [1, 33, 65, 129] where rows <= maxRows { _ = try multiplier(Self.tile(rows: rows), w.type) }
         _ = try buffer(values: maxRows * w.inputs)
+        if largeInputs {
+            _ = try largePipelines()
+            _ = try exponentBuffer(rows: maxRows)
+        }
+    }
+
+    /// The threads that look through one row, or scale its results back.
+    private static let rowThreads = 256
+
+    /// What large inputs take in place of the converter, and after the multiply.
+    private func largePipelines() throws -> (convert: any MTLComputePipelineState, back: any MTLComputePipelineState) {
+        let convert = try library.pipeline("accel_half_large", constants: [:])
+        try MatMulRow.check(convert, threads: Self.rowThreads)
+        let back = try library.pipeline("accel_scale_back", constants: [:])
+        try MatMulRow.check(back, threads: Self.rowThreads)
+        return (convert, back)
+    }
+
+    private func exponentBuffer(rows: Int) throws -> any MTLBuffer {
+        let bytes = Self.exponentBytes(rows: rows)
+        if let exponents, exponents.length >= bytes { return exponents }
+        guard let made = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+            throw GPUError.allocationFailed(bytes: bytes)
+        }
+        exponents = made
+        buffersMade += 1
+        return made
     }
 
     private func converter() throws -> any MTLComputePipelineState {
@@ -66,9 +103,10 @@ final class MatMulAccelerator: MatMulKernel {
     }
 
     private func buffer(values: Int) throws -> any MTLBuffer {
-        if let halves, halves.length >= values * 2 { return halves }
-        guard let made = device.makeBuffer(length: values * 2, options: .storageModePrivate) else {
-            throw GPUError.allocationFailed(bytes: values * 2)
+        let bytes = Self.halvesBytes(values: values)
+        if let halves, halves.length >= bytes { return halves }
+        guard let made = device.makeBuffer(length: bytes, options: .storageModePrivate) else {
+            throw GPUError.allocationFailed(bytes: bytes)
         }
         halves = made
         buffersMade += 1
@@ -76,20 +114,29 @@ final class MatMulAccelerator: MatMulKernel {
     }
 
     func encode(_ e: any MTLComputeCommandEncoder, _ w: WeightMatrix, input: any MTLBuffer, inputOffset: Int,
-                output: any MTLBuffer, outputOffset: Int, rows: Int) throws {
-        let convert = try converter()
+                output: any MTLBuffer, outputOffset: Int, rows: Int, largeInputs: Bool) throws {
+        let large = try largeInputs ? (pipelines: largePipelines(), exponents: exponentBuffer(rows: rows)) : nil
+        let convert = try large?.pipelines.convert ?? converter()
         let tile = Self.tile(rows: rows)
         let pipeline = try multiplier(tile, w.type)
         let values = rows * w.inputs
         let halves = try buffer(values: values)
         // On a concurrent encoder: an earlier multiply may still be reading the halves, which are reused, and the
-        // multiply below has to wait for them.
+        // multiply below has to wait for them. The same holds for the rows' powers of two of large inputs.
         e.orderAfterEarlierDispatches()
         e.setComputePipelineState(convert)
         e.setBuffer(input, offset: inputOffset, index: 0)
         e.setBuffer(halves, offset: 0, index: 1)
-        e.dispatchThreads(MTLSize(width: values, height: 1, depth: 1),
-                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        let perRow = MTLSize(width: Self.rowThreads, height: 1, depth: 1)
+        if let large {
+            var inputs = UInt32(w.inputs)
+            e.setBuffer(large.exponents, offset: 0, index: 2)
+            e.setBytes(&inputs, length: 4, index: 3)
+            e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: perRow)
+        } else {
+            e.dispatchThreads(MTLSize(width: values, height: 1, depth: 1),
+                              threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        }
         var shape = (UInt32(w.inputs), UInt32(w.outputs), UInt32(rows))
         var rowBytes = UInt32(w.rowBytes)
         e.orderAfterEarlierDispatches()
@@ -104,5 +151,14 @@ final class MatMulAccelerator: MatMulKernel {
         e.dispatchThreadgroups(MTLSize(width: (rows + tile.rows - 1) / tile.rows,
                                        height: (w.outputs + tile.outputs - 1) / tile.outputs, depth: 1),
                                threadsPerThreadgroup: MTLSize(width: tile.simdgroups * 32, height: 1, depth: 1))
+        if let large {
+            var outputs = UInt32(w.outputs)
+            e.orderAfterEarlierDispatches()
+            e.setComputePipelineState(large.pipelines.back)
+            e.setBuffer(output, offset: outputOffset, index: 0)
+            e.setBuffer(large.exponents, offset: 0, index: 1)
+            e.setBytes(&outputs, length: 4, index: 2)
+            e.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1), threadsPerThreadgroup: perRow)
+        }
     }
 }

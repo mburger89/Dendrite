@@ -1,0 +1,72 @@
+{
+  "site": "Fernwick community garden",
+  "exported": "2027-03-07T05:00:00Z",
+  "devices": [
+    {
+      "id": "SEN-001",
+      "kind": "temperature",
+      "location": "greenhouse north",
+      "unit": "celsius",
+      "interval_s": 60,
+      "last": {
+        "value": 21.4,
+        "at": "2027-03-04T06:00:00Z"
+      },
+      "limits": {
+        "min": 10.7,
+        "max": 34.2
+      },
+      "active": true,
+      "tags": [
+        "climate"
+      ]
+    },
+    {
+      "id": "SEN-002",
+      "kind": "humidity",
+      "location": "greenhouse north",
+      "unit": "percent",
+      "interval_s": 60,
+      "last": {
+        "value": 63.0,
+        "at": "2027-03-05T07:07:00Z"
+      },
+      "limits": {
+        "min": 31.5,
+        "max": 100.8
+      },
+      "active": true,
+      "tags": [
+        "climate",
+        "alarm"
+      ]
+    },
+    {
+      "id": "SEN-003",
+      "kind": "soil-moisture",
+      "location": "bed A",
+      "unit": "percent",
+      "interval_s": 300,
+      "last": {
+        "value": 31.7,
+        "at": "2027-03-06T08:14:00Z"
+      },
+      "limits": {
+        "min": 15.8,
+        "max": 50.7
+      },
+      "active": true,
+      "calibrated": "2027-01-19"
+    },
+    {
+      "id": "SEN-004",
+      "kind": "air-temperature",
+      "location": "greenhouse",
+      "unit": "celsius",
+      "interval_s": 120,
+      "last": {
+        "value": 18.4,
+        "at": "2027-03-06T08:15:00Z"
+      },
+      "limits": {
+        "min":

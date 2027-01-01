@@ -18,7 +18,9 @@ public struct TensorInfo: Sendable, Equatable {
 ///
 /// The mapping lasts exactly as long as this object. **Every pointer obtained from it dies with it**, so whatever
 /// keeps a pointer, a Metal buffer made without copying for instance, must also keep a reference to the `GGUFFile`.
-/// The file must not be shortened while it is open: touching a page that no longer exists stops the process.
+/// The file must not be shortened while it is open: touching a page that no longer exists stops the process. What the
+/// CPU reads of the tensors after opening is therefore read with `read(_:into:)` and comes back as an error; the GPU's
+/// part ends in a failed command.
 public final class GGUFFile: Sendable {
     public let metadata: [String: GGUFValue]
     /// The tensors of a type we know. Use `tensor(_:)` to be told why a name is absent.
@@ -30,21 +32,27 @@ public final class GGUFFile: Sendable {
     /// The size of the file and of the mapping. The memory behind it runs on, as zeros, to the end of the last page.
     public let mappingLength: Int
     private let unknownTypes: [String: UInt32]
+    /// The tensors of a type we don't know, which `tensors` leaves out.
+    public var unreadableTensorNames: [String] { Array(unknownTypes.keys) }
     // Never written through, so sharing it between threads is safe.
     private nonisolated(unsafe) let mapping: UnsafeMutableRawPointer
+    /// Open for as long as the mapping, for `pageIn` and `read(_:into:)` to read from.
+    private let descriptor: Int32
 
     /// The first byte of the file in memory, on a page boundary. Valid only while this object is alive.
     public var mappingBase: UnsafeRawPointer { UnsafeRawPointer(mapping) }
 
     public init(url: URL) throws(GGUFError) {
-        let (mapping, length) = try Self.map(url)
+        let (descriptor, mapping, length) = try Self.map(url)
         let header: Header
         do throws(GGUFError) {
             header = try Header(UnsafeRawBufferPointer(start: mapping, count: length))
         } catch {
             munmap(mapping, length)
+            close(descriptor)
             throw error
         }
+        self.descriptor = descriptor
         self.mapping = mapping
         mappingLength = length
         metadata = header.metadata
@@ -56,6 +64,7 @@ public final class GGUFFile: Sendable {
 
     deinit {
         munmap(mapping, mappingLength)
+        close(descriptor)
     }
 
     public func tensor(_ name: String) throws(GGUFError) -> TensorInfo {
@@ -87,15 +96,121 @@ public final class GGUFFile: Sendable {
         return try body(bytes(of: info))
     }
 
-    private static func map(_ url: URL) throws(GGUFError) -> (UnsafeMutableRawPointer, Int) {
+    /// Copies exactly these bytes of the file to `buffer`, from the file and not from the mapping: where they can no
+    /// longer be had, as after the file was shortened or its drive went away, this throws.
+    package func read(_ range: Range<Int>, into buffer: UnsafeMutableRawPointer) throws(GGUFError) {
+        try fill(buffer, range) { read(into: $0, count: $1, at: $2) }
+    }
+
+    /// `read` answers as `pread` does, and is asked until all of `range` is in `buffer`.
+    private func fill(_ buffer: UnsafeMutableRawPointer, _ range: Range<Int>,
+                      read: (UnsafeMutableRawPointer, Int, Int) -> Int) throws(GGUFError) {
+        var at = range.lowerBound
+        while at < range.upperBound {
+            let got = read(buffer + (at - range.lowerBound), range.upperBound - at, at)
+            if got > 0 {
+                at += got
+            } else if got == 0 {
+                throw .cannotRead("it is shorter than when it was opened")
+            } else if errno != EINTR {
+                throw .cannotRead(String(cString: strerror(errno)))
+            }
+        }
+    }
+
+    /// Brings these bytes of the file into memory, a piece at a time, so that it can be shown and given up; what is
+    /// there already is not read again. Where ranges overlap or touch, their bytes count once, and what lies past the
+    /// end of the file not at all. `onPiece` gets the bytes done and in all after each piece; false stops, and the
+    /// answer is false.
+    package func pageIn(_ ranges: [Range<Int>], pieceBytes: Int = 64 << 20,
+                        onPiece: (Int, Int) -> Bool) throws(GGUFError) -> Bool {
+        try pageIn(ranges, pieceBytes: pieceBytes, residency: residentPages,
+                   read: { read(into: $0, count: $1, at: $2) }, onPiece: onPiece)
+    }
+
+    /// With the caller's word on which pages are in memory (`residency`, of so many pages from a first one on) and
+    /// its own reading (`read`, which answers as `pread` does), for tests.
+    func pageIn(_ ranges: [Range<Int>], pieceBytes: Int, residency: (Int, Int) -> [Bool],
+                read: (UnsafeMutableRawPointer, Int, Int) -> Int,
+                onPiece: (Int, Int) -> Bool) throws(GGUFError) -> Bool {
+        precondition(pieceBytes > 0, "a piece holds at least a byte")
+        let page = Int(getpagesize())
+        let ranges = merged(ranges)
+        let total = ranges.reduce(0) { $0 + $1.count }
+        var done = 0
+        // What is read is not needed here: reading is what brings the file into memory, where the mapping sees it.
+        var scratch: UnsafeMutableRawPointer?
+        defer { scratch?.deallocate() }
+        for range in ranges {
+            var start = range.lowerBound
+            while start < range.upperBound {
+                let piece = start..<start + min(pieceBytes, range.upperBound - start)
+                let first = piece.lowerBound / page
+                let there = residency(first, (piece.upperBound - 1) / page - first + 1)
+                var index = 0
+                while index < there.count {
+                    guard !there[index] else {
+                        index += 1
+                        continue
+                    }
+                    // Missing pages that follow each other are read in one go.
+                    var end = index + 1
+                    while end < there.count, !there[end] { end += 1 }
+                    let at = max(piece.lowerBound, (first + index) * page)
+                    let upTo = min(piece.upperBound, (first + end) * page)
+                    let buffer = scratch ?? .allocate(byteCount: min(pieceBytes, total), alignment: page)
+                    scratch = buffer
+                    try fill(buffer, at..<upTo, read: read)
+                    index = end
+                }
+                done += piece.count
+                guard onPiece(done, total) else { return false }
+                start = piece.upperBound
+            }
+        }
+        return true
+    }
+
+    /// Which of `count` pages of the mapping, from page `first` on, are in memory. Where the system does not say, none
+    /// is, and they are read.
+    func residentPages(from first: Int, count: Int) -> [Bool] {
+        let page = Int(getpagesize())
+        var states = [CChar](repeating: 0, count: count)
+        guard mincore(mapping + first * page, count * page, &states) == 0 else {
+            return [Bool](repeating: false, count: count)
+        }
+        return states.map { Int32($0) & MINCORE_INCORE != 0 }
+    }
+
+    /// `pread` from the file.
+    func read(into buffer: UnsafeMutableRawPointer, count: Int, at offset: Int) -> Int {
+        pread(descriptor, buffer, count, off_t(offset))
+    }
+
+    /// The parts of the ranges that lie in the file, in its order, none overlapping or touching the next.
+    private func merged(_ ranges: [Range<Int>]) -> [Range<Int>] {
+        var result: [Range<Int>] = []
+        for range in ranges.map({ $0.clamped(to: 0..<mappingLength) }).sorted(by: { $0.lowerBound < $1.lowerBound })
+        where !range.isEmpty {
+            if let last = result.last, range.lowerBound <= last.upperBound {
+                result[result.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                result.append(range)
+            }
+        }
+        return result
+    }
+
+    /// The open descriptor, the mapping and its length; nothing is left open where this throws.
+    private static func map(_ url: URL) throws(GGUFError) -> (Int32, UnsafeMutableRawPointer, Int) {
         guard url.isFileURL else { throw .cannotOpen("not a file URL") }
         // Without O_NONBLOCK, opening a named pipe would wait for a writer.
         let descriptor = url.withUnsafeFileSystemRepresentation { path in
             path.map { Darwin.open($0, O_RDONLY | O_NONBLOCK | O_CLOEXEC) } ?? -1
         }
         guard descriptor >= 0 else { throw .cannotOpen(String(cString: strerror(errno))) }
-        // The mapping stays after the descriptor is closed.
-        defer { close(descriptor) }
+        var mapped = false
+        defer { if !mapped { close(descriptor) } }
         var status = stat()
         guard fstat(descriptor, &status) == 0 else { throw .cannotOpen(String(cString: strerror(errno))) }
         guard status.st_mode & S_IFMT == S_IFREG else { throw .cannotOpen("not a regular file") }
@@ -104,7 +219,8 @@ public final class GGUFFile: Sendable {
         guard let mapping = mmap(nil, length, PROT_READ, MAP_SHARED, descriptor, 0), mapping != MAP_FAILED else {
             throw .cannotOpen(String(cString: strerror(errno)))
         }
-        return (mapping, length)
+        mapped = true
+        return (descriptor, mapping, length)
     }
 }
 

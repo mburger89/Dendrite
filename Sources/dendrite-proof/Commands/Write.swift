@@ -1,6 +1,8 @@
+import Dendrite
 import DendriteGGUF
 import DendriteMetal
 import DendriteQwen
+import DendriteSpeed
 import Foundation
 
 /// Writes text with the whole model and prints it as it comes.
@@ -8,12 +10,14 @@ enum Write: ProofCommand {
     static let name = "write"
     static let usage = """
         write --prompt "..." [--chat yes [--think no]] [--limit 300] [--temperature 0.8] [--top-k 40] [--top-p 0.95]
-          [--min-p 0.05] [--seed 0] [--guess no|auto|1...7] [--head quick|full]
-          weights from $DENDRITE_MODEL; --chat yes asks it as one user turn
+          [--min-p 0.05] [--seed 0] [--guess no|auto|1...7] [--head quick|full] [--copy off|planned|MATCH,MOST]
+          weights from $DENDRITE_MODEL; --chat yes asks it as one user turn, in the file's own format. --guess and
+          --think yes are for Qwen3.5 files; --copy is planned unless said for the others, off for Qwen3.5.
+          On a mistral3 file the chat has Devstral's own system text. Markers typed into --prompt stay ordinary text
         """
     static let valueOptions: Set<String> = [
         "--prompt", "--chat", "--think", "--limit", "--temperature", "--top-k", "--top-p", "--min-p", "--seed",
-        "--guess", "--head",
+        "--guess", "--head", "--copy",
     ]
     static let flags: Set<String> = []
 
@@ -25,6 +29,40 @@ enum Write: ProofCommand {
             throw ProofFailure("--guess takes no, auto or 1 to 7, not '\(text)'")
         }
         return .fixed(count)
+    }
+
+    /// What `--copy` asks for. Without it, copying is what `TextGenerator` does on its own for the plain files, and off
+    /// for Qwen3.5 files, whose replies stay as they were; with guessing there is nothing to choose.
+    static func copying(_ text: String?, architecture: String, guessing: Guessing) throws -> Copying {
+        guard let text else { return architecture == "qwen35" || guessing != .off ? .off : .planned }
+        let copying = try parseCopying(text)
+        guard guessing == .off || copying == .off else {
+            throw ProofFailure("--copy goes without --guess: a round has guesses or copies, not both")
+        }
+        return copying
+    }
+
+    /// The tokens of `--prompt`, raw or as one user turn in the file's chat format. `think` is what `--think` says, nil
+    /// where it is not there. The start token is added where the vocabulary wants one, once.
+    static func tokens(_ prompt: String, chat: Bool, think: String?, architecture: String,
+                       tokenizer: Tokenizer) throws -> [Int32] {
+        guard !prompt.isEmpty else { throw ProofFailure("--prompt is empty") }
+        guard think != "yes" || architecture == "qwen35" else {
+            throw ProofFailure("--think yes is for Qwen3.5 and 3.8 files only, not for this \(architecture) file")
+        }
+        guard chat else {
+            guard !tokenizer.encode(prompt, parsesSpecial: false).isEmpty else { throw ProofFailure("--prompt is empty") }
+            return tokenizer.encode(prompt, parsesSpecial: false, addsStart: true)
+        }
+        let format = try chatFormat(architecture: architecture, tokenizer: tokenizer)
+        guard format == .qwen35 else {
+            return try typedTokens(prompt, format, tokenizer)
+        }
+        // Qwen3.5's own: what the user typed stays ordinary text, and the thinking can be left open.
+        let tokens = (tokenizer.startToken.map { [$0] } ?? [])
+            + (try tokenizer.encodeChat(prompt, think: think != "no"))
+        try requireStart(tokens, tokenizer.startToken, of: "--prompt")
+        return tokens
     }
 
     /// What `--head` asks guesses to be scored with.
@@ -55,9 +93,9 @@ enum Write: ProofCommand {
         guard let prompt = try option("prompt", in: arguments) else { throw ProofFailure("--prompt is missing") }
         let chat = try value("chat", "no")
         guard chat == "yes" || chat == "no" else { throw ProofFailure("--chat takes yes or no") }
-        let think = try value("think", "yes")
-        guard think == "yes" || think == "no" else { throw ProofFailure("--think takes yes or no") }
-        guard chat == "yes" || think == "yes" else { throw ProofFailure("--think needs --chat yes") }
+        let think = try option("think", in: arguments)
+        guard think == nil || think == "yes" || think == "no" else { throw ProofFailure("--think takes yes or no") }
+        guard chat == "yes" || think != "no" else { throw ProofFailure("--think needs --chat yes") }
         let limit = try value("limit", 300)
         guard (1...100_000).contains(limit) else { throw ProofFailure("--limit takes 1 to 100000") }
         let standard = SamplerSettings()
@@ -74,14 +112,14 @@ enum Write: ProofCommand {
         }
         let file = try GGUFFile(url: URL(filePath: path))
         let tokenizer = try Tokenizer(file: file)
-        let tokens = chat == "yes"
-            ? try tokenizer.encodeChat(prompt, think: think == "yes")
-            : tokenizer.encode(prompt, parsesSpecial: false)
-        guard !tokens.isEmpty else { throw ProofFailure("--prompt is empty") }
+        let name = try architecture(of: file)
+        let copying = try copying(option("copy", in: arguments), architecture: name, guessing: guessing)
+        let tokens = try tokens(prompt, chat: chat == "yes", think: think, architecture: name, tokenizer: tokenizer)
         // Only as much context as this one reply can use, and nothing for guesses when none are asked for.
-        let model = try QwenModel(gpu: GPU(), file: file, contextTokens: tokens.count + limit,
-                                  maxGuesses: guessing == .off ? 0 : 7, guessing: guessing == .off ? nil : head)
-        let written = try TextGenerator(model: model, tokenizer: tokenizer, guessing: guessing)
+        let most = guessing != .off ? 7 : copying != .off ? GuessPlan().copyGuesses : 0
+        let model = try openModel(gpu: GPU(), file: file, contextTokens: tokens.count + limit, maxGuesses: most,
+                                  guessing: guessing == .off ? nil : head)
+        let written = try TextGenerator(model: model, tokenizer: tokenizer, guessing: guessing, copying: copying)
             .write(prompt: tokens, settings: settings, limit: limit) { text in
                 print(text, terminator: "")
                 fflush(stdout)

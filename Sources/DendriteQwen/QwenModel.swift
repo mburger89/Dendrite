@@ -1,70 +1,29 @@
 import DendriteGGUF
 import DendriteMetal
+import DendriteModel
 import DendriteOps
 import Foundation
 import Metal
 
-/// For which tokens of a step the output table runs.
-public enum ScoredRows: Sendable {
-    case none, last, all
-}
-
-public struct StepResult {
-    /// The best token after each scored row: none, one for the last token, or one for every token.
-    public let topTokens: [Int32]
-    public let time: GPUTime
-    private let table: (any MTLBuffer)?
-    private let vocabulary: Int
-    /// The model's count of the steps it has run, and what it was for this one.
-    private let steps: StepCount
-    private let step: Int
-
-    init(topTokens: [Int32], time: GPUTime, table: (any MTLBuffer)?, vocabulary: Int, steps: StepCount) {
-        self.steps = steps
-        step = steps.value
-        self.topTokens = topTokens
-        self.time = time
-        self.table = table
-        self.vocabulary = vocabulary
-    }
-
-    /// The score of every token after scored row `row`, counted as in `topTokens`. The pointer is into the model's
-    /// own memory: **it is valid only until the model's next step**, and only while this result is kept. Asking after
-    /// that step stops the program.
-    public func scores(row: Int) -> UnsafeBufferPointer<Float> {
-        precondition(steps.value == step,
-                     "these are the scores of an older step, which a newer one has overwritten: read them before it")
-        precondition(row >= 0 && row < topTokens.count, "\(topTokens.count) rows were scored")
-        guard let table else { preconditionFailure("scored rows have a table") }
-        let start = (table.contents() + row * vocabulary * 4).bindMemory(to: Float.self, capacity: vocabulary)
-        return UnsafeBufferPointer(start: start, count: vocabulary)
-    }
-}
-
-/// How many steps a model has run, shared with its results.
-final class StepCount {
-    var value = 0
-}
-
 /// The whole of Qwen3.8 over one GGUF file: tokens in, scores of the next token out. One sequence, one step at a
 /// time, from one thread. A step is one command buffer.
 public final class QwenModel {
-    private enum Layer {
+    enum Layer {
         case deltaNet(DeltaNetLayer)
         case attention(AttentionLayer)
     }
+
+    public static let defaultMaxGuesses = 7
 
     public let configuration: QwenConfiguration
     public let contextTokens: Int
     public let maxRows: Int
     public let maxGuesses: Int
     /// How many tokens have been read.
-    public private(set) var position = 0
+    public var position: Int { sequence.position }
 
     private let stream: CommandStream
-    /// The part of the mapped file that holds the layers' tensors. All their matrices are read through it.
-    private let mapped: any MTLBuffer
-    private let file: GGUFFile
+    private let memory: ModelMemory
     /// The one that all layers and the output table multiply with.
     let matmul: MatMul
     private let embedding: Embedding
@@ -72,24 +31,18 @@ public final class QwenModel {
     let guessing: GuessingLayer?
     /// The GPU's own time for the command buffers of the last draft.
     public private(set) var draftGPUSeconds = 0.0
-    private var layers: [Layer] = []
-    private var states: [DeltaNetState] = []
+    var layers: [Layer] = []
+    var states: [DeltaNetState] = []
     /// The rows that go from layer to layer.
     private let rowsBetween: any MTLBuffer
-    /// The last successful step: where it began, how many tokens it had, and how many of them stand.
-    private var last: (start: Int, rows: Int, kept: Int)?
-    private let steps = StepCount()
-    /// A step failed after it may have changed what the model remembers. Until `reset()`, no more steps.
-    private var failed = false
+    let sequence = StepSequence()
     /// For tests: a copy of the rows after layer `key` (-1: after the embedding) is left in the buffer.
     var taps: [Int: any MTLBuffer] = [:]
-    /// A `Residency`, whose name a property cannot carry below macOS 15.
-    private var residency: AnyObject?
 
     /// `keepResidentSeconds` is what the property of that name starts as; it also covers the time after the load.
     /// With `guessing`, the file's guessing layer is loaded as well and `draft` can be asked; without, nothing of it is.
     public convenience init(gpu: GPU, file: GGUFFile, contextTokens: Int, maxRows: Int = 512,
-                            maxGuesses: Int = 7, keepResidentSeconds: TimeInterval = 180,
+                            maxGuesses: Int = QwenModel.defaultMaxGuesses, keepResidentSeconds: TimeInterval = 180,
                             guessing: GuessingHead? = nil) throws {
         try self.init(gpu: gpu, file: file, contextTokens: contextTokens, maxRows: maxRows, maxGuesses: maxGuesses,
                       stream: CommandStream(gpu: gpu), keepResidentSeconds: keepResidentSeconds, guessing: guessing)
@@ -97,28 +50,24 @@ public final class QwenModel {
 
     /// Tests give a stream of their own, to make a command buffer fail, and their own word on memory pressure and
     /// residency.
-    init(gpu: GPU, file: GGUFFile, contextTokens: Int, maxRows: Int, maxGuesses: Int, stream: CommandStream,
+    package init(gpu: GPU, file: GGUFFile, contextTokens: Int, maxRows: Int, maxGuesses: Int, stream: CommandStream,
          workingSetLimit: Int? = nil, keepResidentSeconds: TimeInterval = 180,
          underPressure: @escaping @Sendable () -> Bool = { KeepAlive.systemIsUnderPressure() },
          residencyRequests: ((AnyObject) -> any ResidencyRequests)? = nil, guessing: GuessingHead? = nil) throws {
         guard #available(macOS 26, *), gpu.hasAccelerators else { throw QwenError.needsNewerSystem }
-        // The upper ends are far beyond any use; they keep the sizes of the buffers from overflowing.
-        guard (1...1 << 22).contains(contextTokens), (1...1 << 16).contains(maxRows), (0...4096).contains(maxGuesses) else {
-            throw QwenError.badSettings("a context holds 1 to 4194304 tokens, a step 1 to 65536, and 0 to 4096 are guesses")
-        }
+        try StepSequence.checkSizes(contextTokens: contextTokens, maxRows: maxRows, maxGuesses: maxGuesses)
         let configuration = try QwenConfiguration(file: file)
         self.configuration = configuration
         self.contextTokens = contextTokens
         self.maxRows = maxRows
         self.maxGuesses = maxGuesses
-        self.file = file
         self.stream = stream
 
         // All the buffers made from here on are what the model works with, and are kept resident together.
         gpu.startCollecting()
         defer { _ = gpu.stopCollecting() }  // For an error on the way; after the call below there is nothing left.
-        let mapped = try Self.layerBuffer(gpu: gpu, file: file, layers: 0..<configuration.layers)
-        self.mapped = mapped
+        memory = try ModelMemory(gpu: gpu, file: file, layers: 0..<configuration.layers)
+        let mapped = memory.mapped
 
         let workspace = try LayerWorkspace(gpu: gpu, heads: configuration.heads, width: configuration.width,
                                            feedForwardWidth: configuration.feedForwardWidth, maxRows: maxRows)
@@ -139,15 +88,15 @@ public final class QwenModel {
         }
         embedding = try Embedding(gpu: gpu, file: file, width: configuration.width, maxRows: maxRows)
         // The table's weights are a buffer of their own: they need not lie next to the layers'.
-        output = try OutputTable(gpu: gpu, file: file, workspace: workspace,
-                                 configuration: configuration, rows: min(maxGuesses + 1, maxRows))
+        output = try OutputTable(gpu: gpu, file: file, workspace: workspace.base,
+                                 shape: configuration.outputShape, rows: min(maxGuesses + 1, maxRows))
         if let guessing {
             let index = configuration.layers
-            guard file.tensors["blk.\(index).nextn.eh_proj.weight"] != nil else { throw QwenError.noGuessingLayer }
+            guard configuration.hasGuessingLayer else { throw QwenError.noGuessingLayer }
             // A buffer of its own over the layer's part of the file, so that a model without it does not wire it.
             self.guessing = try GuessingLayer(
                 gpu: gpu, file: file, workspace: attention, configuration: configuration,
-                mapped: Self.layerBuffer(gpu: gpu, file: file, layers: index..<index + 1),
+                mapped: ModelMemory.layerBuffer(gpu: gpu, file: file, layers: index..<index + 1),
                 // A table the quick head cannot reduce is scored whole.
                 quickOver: guessing == .quick && QuickHead.takes(output.weights) ? output.weights : nil)
         } else {
@@ -162,28 +111,64 @@ public final class QwenModel {
             }
         } + (self.guessing?.matrices ?? []), maxRows: maxRows)
         try matmul.prepare([output.weights], maxRows: min(maxGuesses + 1, maxRows))
-        rowsBetween = try gpu.buffer(bytes: maxRows * configuration.width * MemoryLayout<Float>.stride)
+        rowsBetween = try gpu.buffer(bytes: SharedWorkspace.rowsBytes(maxRows: maxRows, columns: configuration.width))
 
-        // More than this and the system moves memory in and out while the model runs, or refuses it. Counted is all
-        // that Metal holds for this process: the buffers over the file's tensors, the other buffers made above, and
-        // whatever was there before.
-        let limit = workingSetLimit ?? Int(gpu.device.recommendedMaxWorkingSetSize)
-        let held = gpu.device.currentAllocatedSize
-        guard held <= limit else { throw QwenError.tooLargeForMemory(bytes: held, limit: limit) }
-
-        // Without this the system wires the memory anew for a command buffer that follows a pause.
         // The multiplies' own buffers are not made through `gpu`, so they are added by name.
-        residency = try Residency(gpu: gpu, stream: stream, allocations: gpu.stopCollecting() + matmul.ownBuffers,
-                                  keepResidentSeconds: keepResidentSeconds, underPressure: underPressure,
-                                  requests: residencyRequests)
+        try memory.keepResident(gpu: gpu, stream: stream, allocations: gpu.stopCollecting() + matmul.ownBuffers,
+                                workingSetLimit: workingSetLimit, keepResidentSeconds: keepResidentSeconds,
+                                underPressure: underPressure, requests: residencyRequests)
     }
 
-    deinit {
-        // The residency set holds buffers over the mapped file: renewal has to stop, and the set to leave the queue,
-        // before the file can be unmapped. Left to themselves the properties go in the order they are declared, and the
-        // file would go first.
-        residency = nil
+    /// What a copy of a model's running state takes, the keys and values of its attention layers aside: the position
+    /// and the count of carried rows, each delta-net layer's state, and with guessing the guessing layer's last row.
+    package static func fixedStateBytes(configuration: QwenConfiguration, maxGuesses: Int, guessing: Bool) -> Int {
+        let deltaNets = (0..<configuration.layers).count { !configuration.isAttention(layer: $0) }
+        let layer = DeltaNetState.fixedBytes(shape: DeltaNetShape(configuration.heads),
+                                             maxRollback: DeltaNetLayer.maxRollback(maxGuesses: maxGuesses))
+        return 2 * MemoryLayout<Int64>.stride + deltaNets * layer
+            + (guessing ? configuration.width * MemoryLayout<Float>.stride : 0)
     }
+
+    /// The widest matrix of the model, which sizes the multiplies' scratch.
+    static func widestInputs(_ configuration: QwenConfiguration) -> Int {
+        let layers = configuration.layers + (configuration.hasGuessingLayer ? 1 : 0)
+        return (0..<layers).flatMap { configuration.layerTensors($0) }.filter(\.isMatrix).map { $0.shape[0] }.max() ?? 0
+    }
+
+    /// What `heldBytes` of a model made with these will be, worked out from the header: nothing is made. `guessing` as
+    /// the initialiser takes it.
+    package static func gpuBytes(file: GGUFFile, configuration: QwenConfiguration, contextTokens: Int, maxRows: Int,
+                                 maxGuesses: Int, guessing: GuessingHead?) throws -> Int {
+        let heads = configuration.heads, width = configuration.width
+        let layers = (0..<configuration.layers).reduce(0) { sum, index in
+            sum + (configuration.isAttention(layer: index)
+                ? AttentionLayer.bytes(shape: heads.attention, width: width, maxTokens: contextTokens)
+                : DeltaNetLayer.bytes(heads: heads, width: width, maxGuesses: maxGuesses))
+        }
+        let table = try file.tensor(configuration.outputTensor)
+        var bytes = try ModelMemory.layerRange(file: file, layers: 0..<configuration.layers).count
+            + layers
+            + LayerWorkspace.bytes(heads: heads, width: width, feedForwardWidth: configuration.feedForwardWidth,
+                                   maxRows: maxRows)
+            + DeltaNet.bytes(heads: heads, maxRows: maxRows)
+            + AttentionWorkspace.bytes(heads: heads, maxTokens: contextTokens, maxRows: maxRows)
+            + Embedding.bytes(type: file.tensor("token_embd.weight").type, width: width, maxRows: maxRows)
+            + OutputTable.bytes(file: file, shape: configuration.outputShape,
+                                rows: min(maxGuesses + 1, maxRows), maxRows: maxRows)
+            + SharedWorkspace.rowsBytes(maxRows: maxRows, columns: width)
+            + MatMul.scratchBytes(inputs: widestInputs(configuration), maxRows: maxRows)
+        if let guessing {
+            guard configuration.hasGuessingLayer else { throw QwenError.noGuessingLayer }
+            let index = configuration.layers
+            bytes += try ModelMemory.layerRange(file: file, layers: index..<index + 1).count
+                + GuessingLayer.bytes(configuration: configuration, maxTokens: contextTokens, maxRows: maxRows,
+                                      quick: guessing == .quick && QuickHead.takes(type: table.type, inputs: width))
+        }
+        return bytes
+    }
+
+    /// The lengths of all the buffers on the residency set.
+    package var heldBytes: Int { memory.heldBytes }
 
     /// How long after the load and after each step the model's memory is kept wired for the GPU, so that the next step
     /// need not wait for it: 180 seconds unless set, 0 for never. Memory pressure ends it sooner.
@@ -192,109 +177,56 @@ public final class QwenModel {
         set { keepAlive?.limit = newValue }
     }
 
-    var keepAlive: KeepAlive? {
-        guard #available(macOS 15, *) else { return nil }
-        return (residency as? Residency)?.keepAlive
-    }
-
-    /// One buffer over the part of the file from the first to the last tensor of the layers that run. What is left out,
-    /// Metal does not wire: the header, the embedding, and the layer behind the last one, which only guessing needs
-    /// and gets a buffer of its own.
-    private static func layerBuffer(gpu: GPU, file: GGUFFile, layers: Range<Int>) throws -> any MTLBuffer {
-        var first = Int.max, end = 0
-        for info in file.tensors.values where info.name.hasPrefix("blk.") {
-            guard let layer = Int(info.name.dropFirst(4).prefix { $0 != "." }), layers.contains(layer) else { continue }
-            let start = file.absoluteOffset(of: info)
-            first = min(first, start)
-            end = max(end, start + info.byteCount)
-        }
-        guard first < end else { throw QwenError.missingValue("tensor of any layer") }
-        // Whole pages; what a last page has beyond the file reads as zero.
-        let page = Int(getpagesize())
-        first = first / page * page
-        let length = (end - first + page - 1) / page * page
-        guard length <= gpu.device.maxBufferLength else {
-            throw QwenError.fileTooLarge(bytes: length, limit: gpu.device.maxBufferLength)
-        }
-        return try gpu.buffer(noCopy: UnsafeRawBufferPointer(start: file.mappingBase + first, count: length))
-    }
+    var keepAlive: KeepAlive? { memory.keepAlive }
 
     /// How much of the file Metal holds.
-    var fileBytesForGPU: Int { mapped.length + output.weights.buffer.length }
+    var fileBytesForGPU: Int { memory.mapped.length + output.weights.buffer.length }
 
     /// Reads tokens, at most `maxRows`. `scores` says for which of them the output table runs. After an error from
     /// the GPU, or a row of scores with one that is not a number or an infinite best one, the model refuses further
     /// steps until `reset()`.
     public func step(_ tokens: [Int32], scores: ScoredRows) throws -> StepResult {
-        guard !failed else { throw QwenError.needsReset }
         let rows = tokens.count
-        guard rows > 0 else { throw QwenError.emptyStep }
-        guard rows <= maxRows else { throw QwenError.tooManyTokens(tokens: rows, maxRows: maxRows) }
-        guard position + rows <= contextTokens else {
-            throw QwenError.contextFull(tokens: position + rows, capacity: contextTokens)
-        }
-        if let bad = tokens.first(where: { $0 < 0 || Int($0) >= configuration.vocabulary }) {
-            throw QwenError.unknownToken(bad)
-        }
-        let scored = switch scores {
-        case .none: 0
-        case .last: 1
-        case .all: rows
-        }
-        try output.reserve(rows: scored)
-        // No renewal of residency while the step's commands keep the memory themselves.
-        let keepAlive = keepAlive
-        keepAlive?.stepBegan()
-        defer { keepAlive?.stepEnded() }
+        let scored = try sequence.scoredRows(tokens, scores, maxRows: maxRows, contextTokens: contextTokens,
+                                             vocabulary: configuration.vocabulary)
         let x = rowsBetween, start = position
-        steps.value += 1
-        // The layers set their own barriers and end with one.
-        // Set until the step has gone through: a command buffer that fails leaves the states and caches half written.
-        failed = true
-        guessing?.beginStep()
-        let time = try stream.run(advancing: states, dispatchType: .concurrent) { e in
-            embedding.encode(e, tokens: tokens, output: x)
-            e.orderAfterEarlierDispatches()
-            tap(e, -1, rows: rows)
-            if let guessing {
-                guessing.encodeEmbeddingHalf(e, embedded: x, rows: rows)
+        let result = try sequence.run(rows: rows, scored: scored, output: output,
+                                      vocabulary: configuration.vocabulary, keepAlive: keepAlive) {
+            // The layers set their own barriers and end with one.
+            guessing?.beginStep()
+            return try stream.run(advancing: states, dispatchType: .concurrent) { e in
+                try embedding.encode(e, tokens: tokens, output: x)
                 e.orderAfterEarlierDispatches()
-            }
-            for (index, layer) in layers.enumerated() {
-                switch layer {
-                case .deltaNet(let layer): try layer.encode(e, input: x, output: x, rows: rows)
-                case .attention(let layer): try layer.encode(e, input: x, output: x, rows: rows, position: start)
+                tap(e, -1, rows: rows)
+                if let guessing {
+                    guessing.encodeEmbeddingHalf(e, embedded: x, rows: rows)
+                    e.orderAfterEarlierDispatches()
                 }
-                tap(e, index, rows: rows)
-            }
-            if let guessing {
-                // Every row is normed, as the guessing layer takes all of them, and the table scores from there.
-                let row = configuration.width * MemoryLayout<Float>.stride
-                output.encodeNorm(e, input: x, inputOffset: 0, output: guessing.states, outputOffset: row, rows: rows)
-                if scored > 0 {
-                    try output.score(e, normed: guessing.states, offset: (1 + rows - scored) * row, count: scored,
-                                     into: output.scores)
+                for (index, layer) in layers.enumerated() {
+                    switch layer {
+                    case .deltaNet(let layer): try layer.encode(e, input: x, output: x, rows: rows)
+                    case .attention(let layer):
+                        try layer.encode(e, input: x, output: x, rows: rows, position: start)
+                    }
+                    tap(e, index, rows: rows)
                 }
-                try guessing.encodeFollow(e, x: x, rows: rows, position: start)
-            } else if scored > 0 {
-                try output.encode(e, input: x, first: rows - scored, count: scored)
+                if let guessing {
+                    // Every row is normed, as the guessing layer takes all of them, and the table scores from there.
+                    let row = configuration.width * MemoryLayout<Float>.stride
+                    output.encodeNorm(e, input: x, inputOffset: 0, output: guessing.states, outputOffset: row,
+                                      rows: rows)
+                    if scored > 0 {
+                        try output.score(e, normed: guessing.states, offset: (1 + rows - scored) * row,
+                                         count: scored, into: output.scores)
+                    }
+                    try guessing.encodeFollow(e, x: x, rows: rows, position: start)
+                } else if scored > 0 {
+                    try output.encode(e, input: x, first: rows - scored, count: scored)
+                }
             }
         }
-        let top = output.topTokens(count: scored)
-        // The GPU names no token (-1) for a row with a NaN. An infinite score beats all others, so it is the pick's.
-        // The same went into the states, so they are no better than the scores.
-        let values = output.scores.contents().bindMemory(to: Float.self, capacity: scored * configuration.vocabulary)
-        if top.enumerated().contains(where: { row, pick in
-            pick < 0 || !values[row * configuration.vocabulary + Int(pick)].isFinite
-        }) {
-            throw QwenError.unusableScores
-        }
-        failed = false
-        position = start + rows
-        last = (start, rows, rows)
         guessing?.stepped(rows: rows)
-        return StepResult(topTokens: top, time: time, table: scored > 0 ? output.scores : nil,
-                          vocabulary: configuration.vocabulary, steps: steps)
+        return result
     }
 
     /// Whether the model was made with guessing.
@@ -308,7 +240,7 @@ public final class QwenModel {
     /// the guessing layer's best for the one before it. Changes nothing a later step or draft can see. Fewer come back
     /// at the end of the context or for unusable scores, and none from a model without guessing.
     public func draft(after token: Int32, count: Int) throws -> [Int32] {
-        guard !failed else { throw QwenError.needsReset }
+        guard !sequence.failed else { throw QwenError.needsReset }
         guard token >= 0 && Int(token) < configuration.vocabulary else { throw QwenError.unknownToken(token) }
         draftGPUSeconds = 0
         // The guesses have to fit behind `token`, which takes a place itself.
@@ -321,9 +253,9 @@ public final class QwenModel {
         defer { guessing.layer.rewind(to: position) }
         var guesses: [Int32] = [], next = token
         for index in 0..<count {
-            // A command buffer each: the next one's embedding row is copied by the CPU, which has to know the guess.
+            // A command buffer each: the next one's embedding row is read by the CPU, which has to know the guess.
             let time = try stream.run(dispatchType: .concurrent) { e in
-                embedding.encode(e, tokens: [next], output: rowsBetween)
+                try embedding.encode(e, tokens: [next], output: rowsBetween)
                 e.orderAfterEarlierDispatches()
                 try guessing.encodeGuess(e, x: rowsBetween, position: position + index, first: index == 0,
                                          table: output)
@@ -345,18 +277,14 @@ public final class QwenModel {
     /// Keeps the first `accepted` tokens of the last step and forgets the rest, of which there can be at most
     /// `maxGuesses`. A second call can only keep fewer.
     public func keep(_ accepted: Int) throws {
-        guard let last, !failed else { throw QwenError.nothingToKeep }
-        let allowed = min(max(0, last.rows - maxGuesses), last.kept)...last.kept
-        guard allowed.contains(accepted) else { throw QwenError.cannotKeep(accepted: accepted, allowed: allowed) }
+        let position = try sequence.keep(accepted, maxGuesses: maxGuesses)
         for layer in layers {
             switch layer {
             case .deltaNet(let layer): layer.keep(accepted)
-            case .attention(let layer): layer.rewind(to: last.start + accepted)
+            case .attention(let layer): layer.rewind(to: position)
             }
         }
-        position = last.start + accepted
         guessing?.keep(accepted, position: position)
-        self.last?.kept = accepted
     }
 
     /// Back to an empty sequence, also after a failed step.
@@ -368,8 +296,12 @@ public final class QwenModel {
             }
         }
         guessing?.reset()
-        position = 0
-        last = nil
-        failed = false
+        sequence.reset()
     }
+}
+
+extension QwenModel: LanguageModel {
+    public var vocabulary: Int { configuration.vocabulary }
+    /// Replies stay as they were before there was copying.
+    public var copiesByDefault: Bool { false }
 }

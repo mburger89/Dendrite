@@ -1,3 +1,4 @@
+import DendriteTestSupport
 import Foundation
 import Metal
 import Testing
@@ -143,8 +144,8 @@ private final class RecordingEncoder: NSObject {
             start: file.mappingBase, count: (file.mappingLength + page - 1) / page * page))
         let workspace = try LayerWorkspace(gpu: gpu, heads: .qwen27B, width: TinyModel.width,
                                            feedForwardWidth: TinyModel.feedForward, maxRows: 4)
-        let table = try OutputTable(gpu: gpu, file: file, mapped: mapped, workspace: workspace,
-                                    configuration: QwenConfiguration(file: file), rows: 1)
+        let table = try OutputTable(gpu: gpu, file: file, mapped: mapped, workspace: workspace.base,
+                                    shape: QwenConfiguration(file: file).outputShape, rows: 1)
         let input = try row(TinyModel.width)
         let recording = try record { e in
             try table.encode(e, input: input, first: 0, count: 1)

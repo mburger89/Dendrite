@@ -38,8 +38,44 @@ public final class QuickHead {
 
     /// Whether the head can be built over `weights`: Q6_K or BF16, in rows of a multiple of 1024 weights.
     public static func takes(_ weights: WeightMatrix) -> Bool {
-        exactKernel(weights.type) != nil && weights.inputs % 1024 == 0
+        takes(type: weights.type, inputs: weights.inputs)
     }
+
+    package static func takes(type: TensorType, inputs: Int) -> Bool {
+        exactKernel(type) != nil && inputs % 1024 == 0
+    }
+
+    /// The buffers' lengths for a table of `tokens` rows of `inputs` weights.
+    private struct Lengths {
+        let runs, bricks, room: Int
+        let signs, table, planes, blocks, scores, best, histogram, list, exact: Int
+        /// `top`, `last` and `count` hold one number each.
+        let number = 4, arguments = 12, picked = 8
+
+        init(tokens: Int, inputs: Int) {
+            runs = inputs / 256
+            bricks = (tokens + 31) / 32
+            // The last bin of the histogram may hold more than were asked for.
+            room = QuickHead.kept * 4
+            signs = runs * 8 * 4
+            // A block of 256 weights of a brick: 32 scales, then 8 words of signs for each of 32 tokens.
+            table = bricks * runs * (64 + 1024)
+            planes = 4 * runs * 32  // four bits a state value
+            blocks = runs * 8
+            scores = tokens * 4
+            best = bricks * 4
+            histogram = QuickHead.bins * 4
+            list = room * 4
+            exact = room * 4
+        }
+
+        var total: Int {
+            signs + table + planes + blocks + scores + best + histogram + list + exact + 3 * number + arguments + picked
+        }
+    }
+
+    /// What the buffers of a head over such a table take.
+    package static func bytes(tokens: Int, inputs: Int) -> Int { Lengths(tokens: tokens, inputs: inputs).total }
 
     /// Builds the reduced table from `weights`, a matrix that `takes` says yes to. All the pipelines are made here, so
     /// that encoding a guess makes nothing.
@@ -49,29 +85,25 @@ public final class QuickHead {
         self.exactKernel = exactKernel
         self.weights = weights
         tokens = weights.outputs
-        let runs = weights.inputs / 256
-        let bricks = (tokens + 31) / 32
-        // The last bin of the histogram may hold more than were asked for.
-        let room = Self.kept * 4
-        shape = Shape(runs: UInt32(runs), tokens: UInt32(tokens), bricks: UInt32(bricks), kept: UInt32(Self.kept),
-                      room: UInt32(room))
-        // A block of 256 weights of a brick: 32 scales, then 8 words of signs for each of 32 tokens.
-        tableBytes = bricks * runs * (64 + 1024)
-        library = try KernelLibrary(gpu: gpu, sources: ["unpack.h.metal", "quickhead.metal"], bundle: OpsKernels.bundle)
-        signs = try Self.signs(runs: runs).withUnsafeBytes { try gpu.buffer(copying: $0) }
+        let lengths = Lengths(tokens: tokens, inputs: weights.inputs)
+        shape = Shape(runs: UInt32(lengths.runs), tokens: UInt32(tokens), bricks: UInt32(lengths.bricks),
+                      kept: UInt32(Self.kept), room: UInt32(lengths.room))
+        tableBytes = lengths.table
+        library = try KernelLibrary(gpu: gpu, sources: ["unpack.h.metal", "quickhead.metal"], bundle: OpsKernels.bundle())
+        signs = try Self.signs(runs: lengths.runs).withUnsafeBytes { try gpu.buffer(copying: $0) }
         table = try gpu.buffer(bytes: tableBytes)
-        planes = try gpu.buffer(bytes: 4 * runs * 32)  // four bits a state value
-        blocks = try gpu.buffer(bytes: runs * 8)
-        scores = try gpu.buffer(bytes: tokens * 4)
-        best = try gpu.buffer(bytes: bricks * 4)
-        top = try gpu.buffer(bytes: 4)
-        histogram = try gpu.buffer(bytes: Self.bins * 4)
-        last = try gpu.buffer(bytes: 4)
-        count = try gpu.buffer(bytes: 4)
-        list = try gpu.buffer(bytes: room * 4)
-        arguments = try gpu.buffer(bytes: 12)
-        exact = try gpu.buffer(bytes: room * 4)
-        picked = try gpu.buffer(bytes: 8)
+        planes = try gpu.buffer(bytes: lengths.planes)
+        blocks = try gpu.buffer(bytes: lengths.blocks)
+        scores = try gpu.buffer(bytes: lengths.scores)
+        best = try gpu.buffer(bytes: lengths.best)
+        top = try gpu.buffer(bytes: lengths.number)
+        histogram = try gpu.buffer(bytes: lengths.histogram)
+        last = try gpu.buffer(bytes: lengths.number)
+        count = try gpu.buffer(bytes: lengths.number)
+        list = try gpu.buffer(bytes: lengths.list)
+        arguments = try gpu.buffer(bytes: lengths.arguments)
+        exact = try gpu.buffer(bytes: lengths.exact)
+        picked = try gpu.buffer(bytes: lengths.picked)
         try build(gpu: gpu)
         for name in ["quick_state", "quick_top", "quick_histogram", "quick_threshold", "quick_gather",
                      "quick_arguments", exactKernel, "quick_pick"] {

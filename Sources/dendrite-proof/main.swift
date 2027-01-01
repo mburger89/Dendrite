@@ -2,7 +2,13 @@
 let commands: [any ProofCommand.Type] = [
     AttentionLayerTiming.self,
     Bandwidth.self,
+    ChatCheck.self,
     Compare.self,
+    CopyRounds.self,
+    LoadTime.self,
+    OnOffReport.self,
+    SettingsReport.self,
+    WeightBytes.self,
     GuessReport.self,
     GuessRun.self,
     GuessSpeed.self,

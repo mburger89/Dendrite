@@ -1,33 +1,6 @@
 import DendriteSpeed
 import Foundation
 
-private let usage = """
-    usage: dendrite-check capture --model M --out DIR [--rows 1]
-           dendrite-check time --model M --piece {deltanet|attention|mtp|output|matmul:<tensor>} --rows N [--depth D]
-                               [--replay K] [--captures DIR] [--runs R]
-           dendrite-check baseline --model M [--runs R]
-           dendrite-check rounds --model M --rows 1,4,... [--snapshots 4] [--extra yes] [--runs R]
-           dendrite-check speed --model M --part {write|check|read-512|read-2000|read-8000|pause|steady} [--turn N]
-                               [--rest SECONDS] [--quick yes]
-           dendrite-check guess-texts --model M --out FILE --mode greedy|sampled [--quick yes]
-           dendrite-check guess-speed --model M --texts FILE --arm guess|plain|four --mode greedy|sampled [--turn N]
-                               [--prompts 0,1,...] [--quick yes]
-           dendrite-check count-list --model M --dirs D1,D2 --size N --out FILE
-           dendrite-check accept --model M --prompts 0,1,... --out DIR [--limit 320] [--sizes 65536,...] [--list name=FILE]
-           dendrite-check tokenize --model M --file texts.json --out tokens.json
-           dendrite-check reference-tokens --model M --dir Tests/Fixtures/reference [--long TOKENS]
-           dendrite-check reference --model M --dir Tests/Fixtures/reference --parts 512,1,greedy [--texts data]
-           dendrite-check quick-write --model M --out DIR [--limit 220] [--fresh yes] [--seeds 1,2]
-           dendrite-check quick-states --model M [--dir Tests/Fixtures/reference] --out DIR [--positions 250] [--forced yes]
-           dendrite-check quick-sim --model M --out DIR
-           dendrite-check quick-eval --model M --out DIR [--round 1|2|3]
-           dendrite-check format-fixture --out Tests/Fixtures/formats.json
-           dendrite-check reference-summary --dir Tests/Fixtures/reference
-           dendrite-check guesses --model M --out FILE [--dir Tests/Fixtures/reference] [--rows 1]
-           dendrite-check name --model M
-           dendrite-check acceptance --file RESULTS [--checks ms1,ms2,... --guess ms --output ms [--reading ms] --sizes name=N,...]
-    """
-
 private func option(_ name: String) -> String? {
     let arguments = CommandLine.arguments
     guard let i = arguments.firstIndex(of: "--\(name)"), i + 1 < arguments.count else { return nil }
@@ -35,7 +8,7 @@ private func option(_ name: String) -> String? {
 }
 
 private func required(_ name: String) throws -> String {
-    try require(option(name), "missing --\(name)\n\(usage)")
+    try require(option(name), "missing --\(name)\n\(checkUsage)")
 }
 
 private func integer(_ name: String, default value: Int) throws -> Int {
@@ -44,9 +17,20 @@ private func integer(_ name: String, default value: Int) throws -> Int {
 }
 
 do {
-    switch CommandLine.arguments.dropFirst().first {
+    try checkOptions(Array(CommandLine.arguments.dropFirst()))
+    let command = CommandLine.arguments.dropFirst().first
+    // Before anything is loaded.
+    if let command, deltaNetCommands.contains(command) { try requireDeltaNet(ModelShape(path: required("model")), for: command) }
+    switch command {
     case "capture":
-        if try rowsOption(CommandLine.arguments) == nil {
+        if let folder = option("long") {
+            try captureLongPositions(modelPath: required("model"), directory: URL(fileURLWithPath: folder),
+                                     out: URL(fileURLWithPath: required("out")), from: integer("from", default: 8000),
+                                     to: integer("to", default: 8300))
+        } else if try rowsOption(CommandLine.arguments) == nil {
+            guard try ModelShape(path: required("model")).architecture == .qwen35 else {
+                throw CheckError("the files with one kind of layer are captured with --rows 1 only")
+            }
             try capture(modelPath: required("model"), out: URL(fileURLWithPath: required("out")))
         } else {
             try captureSingleRows(modelPath: required("model"), out: URL(fileURLWithPath: required("out")))
@@ -86,7 +70,14 @@ do {
                             long: option("long") == nil ? nil : integer("long", default: 0))
     case "reference":
         try reference(modelPath: required("model"), directory: URL(fileURLWithPath: required("dir")),
-                      parts: required("parts").split(separator: ",").map(String.init), texts: option("texts"))
+                      parts: required("parts").split(separator: ",").map(String.init), texts: option("texts"),
+                      context: option("context") == nil ? nil : integer("context", default: 0),
+                      greedyNames: option("names")?.split(separator: ",").map(String.init))
+    case "long-piece":
+        try readLongPiece(modelPath: required("model"), directory: URL(fileURLWithPath: required("dir")),
+                          state: URL(fileURLWithPath: required("state")),
+                          to: option("to") == nil ? nil : integer("to", default: 0),
+                          seconds: Double(integer("seconds", default: 230)))
     case "guesses":
         try guesses(modelPath: required("model"), directory: URL(fileURLWithPath: option("dir") ?? "Tests/Fixtures/reference"),
                     out: URL(fileURLWithPath: required("out")),
@@ -105,10 +96,17 @@ do {
         try quickEval(modelPath: required("model"), out: URL(fileURLWithPath: required("out")), round: integer("round", default: 1))
     case "format-fixture":
         try formatFixture(out: URL(fileURLWithPath: required("out")))
+    case "largest":
+        try largestInputs(modelPath: required("model"), directory: URL(fileURLWithPath: required("dir")),
+                          trace: option("trace").map { URL(fileURLWithPath: $0) })
+    case "copy-reference":
+        try copyReference(modelPath: required("model"), directory: URL(fileURLWithPath: required("dir")),
+                          prompts: URL(fileURLWithPath: required("prompts")),
+                          names: option("names")?.split(separator: ",").map(String.init))
     case "reference-summary":
         try referenceSummary(directory: URL(fileURLWithPath: required("dir")))
     case "speed":
-        try speed(modelPath: required("model"), part: require(SpeedPart(rawValue: required("part")), "no such --part"),
+        try speed(modelPath: required("model"), parts: speedParts(required("part")),
                   turn: integer("turn", default: 1), quick: option("quick") != nil,
                   rest: require(Double(option("rest") ?? "5"), "--rest takes seconds"))
     case "guess-texts":
@@ -118,12 +116,27 @@ do {
                        quick: option("quick") != nil)
     case "guess-speed":
         try guessSpeed(modelPath: required("model"), texts: required("texts"),
-                       arm: require(GuessArm(rawValue: required("arm")), "--arm takes guess, plain or four"),
+                       arm: require(GuessArm(rawValue: required("arm")), "--arm takes guess, plain, four or copy"),
                        mode: require(ReplyMode(rawValue: required("mode")), "--mode takes greedy or sampled"),
                        turn: integer("turn", default: 1), quick: option("quick") != nil,
                        prompts: option("prompts")?.split(separator: ",").map {
                            try require(Int($0), "--prompts takes numbers")
-                       })
+                       }, copying: option("copy").map { try CopyingMethod($0) },
+                       copyPrompts: option("copy-prompts") ?? "Tests/Fixtures/copy-prompts.json",
+                       rest: option("rest").map { try require(Double($0), "--rest takes seconds") })
+    case "copy-rounds":
+        try copyRounds(replies: required("replies").split(separator: ",").map(String.init),
+                       methods: required("settings").split(separator: ",").map(String.init),
+                       prompts: (option("prompts") ?? "8,9,10,11").split(separator: ",").map {
+                           try require(Int($0), "--prompts takes numbers")
+                       }, copyPrompts: option("copy-prompts") ?? "Tests/Fixtures/copy-prompts.json")
+    case "copy-check":
+        let methods = try (option("copy") ?? "simple,map-k,map-k4v,mod").split(separator: ",").map {
+            try CopyingMethod(String($0))
+        }
+        try copyCheck(modelPath: required("model"), prompts: URL(fileURLWithPath: required("prompts")),
+                      names: option("names")?.split(separator: ",").map(String.init), methods: methods,
+                      limit: integer("limit", default: 900))
     case "count-list":
         try countList(modelPath: required("model"), directories: required("dirs").split(separator: ",").map { URL(fileURLWithPath: String($0)) },
                       size: integer("size", default: 32768), out: URL(fileURLWithPath: required("out")))
@@ -151,7 +164,7 @@ do {
         }
         try summarizeAcceptance(URL(fileURLWithPath: required("file")), sizes: sizes, costs: costs)
     default:
-        throw CheckError(usage)
+        throw CheckError(checkUsage)
     }
 } catch {
     fputs("\(error)\n", stderr)

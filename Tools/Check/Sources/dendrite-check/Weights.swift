@@ -72,6 +72,16 @@ final class ModelFile {
         let id = gguf_find_key(gguf, name)
         return id < 0 ? nil : Int(gguf_get_val_u32(gguf, id))
     }
+    func optionalString(_ name: String) -> String? {
+        let id = gguf_find_key(gguf, name)
+        guard id >= 0, gguf_get_kv_type(gguf, id) == GGUF_TYPE_STRING else { return nil }
+        return String(cString: gguf_get_val_str(gguf, id))
+    }
+    /// The entries of an array; 0 when the file does not have it.
+    func count(_ name: String) -> Int {
+        let id = gguf_find_key(gguf, name)
+        return id >= 0 && gguf_get_kv_type(gguf, id) == GGUF_TYPE_ARRAY ? gguf_get_arr_n(gguf, id) : 0
+    }
     func has(_ name: String) -> Bool { ggml_get_tensor(meta, name) != nil }
     /// The tensor's type as ggml names it, in capitals where llama.cpp writes them so; nil when the file has no such tensor.
     func typeName(_ name: String) -> String? {

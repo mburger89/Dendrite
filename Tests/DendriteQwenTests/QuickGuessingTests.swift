@@ -1,8 +1,10 @@
+import DendriteTestSupport
 import Foundation
 import Metal
 import Testing
 import DendriteGGUF
 @testable import DendriteMetal
+@testable import DendriteModel
 @testable import DendriteOps
 @testable import DendriteQwen
 

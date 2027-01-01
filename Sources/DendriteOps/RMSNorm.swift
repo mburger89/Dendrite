@@ -9,7 +9,7 @@ public final class RMSNorm {
     private let residual: any MTLComputePipelineState
 
     public init(gpu: GPU) throws(GPUError) {
-        let library = try KernelLibrary(gpu: gpu, sources: ["rms_norm.metal"], bundle: .module)
+        let library = try KernelLibrary(gpu: gpu, sources: ["rms_norm.metal"], bundle: OpsKernels.bundle())
         plain = try library.pipeline("rms_norm", constants: [0: 0])
         residual = try library.pipeline("rms_norm", constants: [0: 1])
     }

@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import DendriteModel
 @testable import DendriteQwen
 @testable import dendrite_proof
 

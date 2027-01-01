@@ -66,6 +66,15 @@ func thisGPULaysTheTensorOutAsAssumed() throws {
     #expect(try MatMul(gpu: gpu).fastestPath(rows: 5) == .acceleratorFew)
 }
 
+/// Asked while a model is being made, when the GPU collects the model's buffers for its residency set.
+@Test(.enabled(if: haveAccelerators))
+func theLayoutProbeIsNotTakenForAModelsBuffer() throws {
+    let gpu = try GPU()
+    gpu.startCollecting()
+    _ = try MatMulAcceleratorFew.readLayout(gpu)
+    #expect(gpu.stopCollecting().isEmpty)
+}
+
 /// On a GPU with another layout the few-row kernel would be wrong, so the many-row path takes its rows.
 @Test(.enabled(if: haveAccelerators))
 func anotherLayoutFallsBackToTheManyRowPath() throws {

@@ -9,7 +9,7 @@ struct Replay {
 
     init(modelPath: String) throws {
         file = try ModelFile(modelPath)
-        shape = try ModelShape(file.optionalUint)
+        shape = try ModelShape(file: file)
         metal = try Metal()
     }
 

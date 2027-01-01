@@ -1,0 +1,5 @@
+[
+  {"name": "code", "user": "Write a Swift type for a fixed-size ring buffer of integers with push, pop, count and iteration from oldest to newest. Then explain each method in a paragraph and write tests for it with Swift Testing."},
+  {"name": "story", "user": "Write a long story of at least six paragraphs about a clockmaker in a mountain village who is asked to repair a clock that runs backwards."},
+  {"name": "german", "user": "Erkläre ausführlich in mehreren Absätzen, wie ein Kühlschrank funktioniert, warum er hinten warm wird und wie man Strom sparen kann. Antworte auf Deutsch."}
+]

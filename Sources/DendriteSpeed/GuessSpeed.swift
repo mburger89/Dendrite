@@ -9,6 +9,11 @@ public enum GuessArm: String, CaseIterable, Codable, Sendable {
     case plain
     /// Ours as in `guess`, llama.cpp with at most 4, as Bismuth used it.
     case four
+    /// Neither loads a guessing layer: both copy from earlier text, at most 63 guesses a round, following whole replies.
+    case copy
+
+    /// Whether the arm opens both engines with their guessing layers.
+    public var usesGuessingLayer: Bool { self == .guess || self == .four }
 }
 
 public enum ReplyMode: String, CaseIterable, Codable, Sendable {
@@ -30,6 +35,10 @@ public struct GuessPlan: Sendable {
     public let maxGuesses = 7
     /// The most guesses of llama.cpp's side in the `four` arm.
     public let fourGuesses = 4
+    /// The most guesses of a round with copying, on both sides: 64 rows with the token they follow.
+    public let copyGuesses = 63
+    /// The prompts of the copying arm that are measured; those after them are for trying settings.
+    static let copyReplies = 8
     /// The seed the followed texts are written with, and the one of the timed runs.
     public let textSeed: UInt32 = 1, timedSeed: UInt32 = 2
     public let limit: Int
@@ -40,18 +49,23 @@ public struct GuessPlan: Sendable {
     /// A short run to see that the commands work. Its figures are not to be quoted.
     public let quick: Bool
 
-    public init(quick: Bool = false) {
+    /// `rest` in place of the usual seconds before every reply, for trying settings, where all of them rest alike.
+    public init(quick: Bool = false, rest: Double? = nil) {
         self.quick = quick
         limit = quick ? 40 : 200
         warmUpTokens = quick ? 12 : 24
-        rest = quick ? 1 : 5
+        self.rest = rest ?? (quick ? 1 : 5)
     }
 
-    /// The prompts of an arm, as indices into `ReplyPrompt.all`.
+    /// The prompts of an arm, as indices into `ReplyPrompt.all`, or for `copy` into `CopyingReplies.prompts`.
     public func prompts(_ arm: GuessArm) -> [Int] {
+        if arm == .copy { return quick ? [0, 5] : Array(0..<Self.copyReplies) }
         if quick { return [0, 7] }
         return arm == .plain ? [0, 3, 7] : Array(ReplyPrompt.all.indices)
     }
+
+    /// The most tokens of a timed reply. A copying reply is followed to its end: the copying is in all of it.
+    public func limit(_ arm: GuessArm) -> Int { arm == .copy && !quick ? 900 : limit }
 
     public func sampling(_ mode: ReplyMode, thinking: Bool) -> Sampling {
         switch mode {
@@ -60,8 +74,12 @@ public struct GuessPlan: Sendable {
         }
     }
 
-    /// The turns an engine has for each reply: ours, llama.cpp's, llama.cpp's, ours.
-    public static func turns(_ engine: String) -> [Int] { engine == "ours" ? [1, 4] : [2, 3] }
+    /// The turns an engine has for each reply: ours, llama.cpp's, llama.cpp's, ours, and for the copying arm that again
+    /// the other way round.
+    public static func turns(_ engine: String, arm: GuessArm) -> [Int] {
+        let two = engine == "ours" ? [1, 4] : [2, 3]
+        return arm == .copy ? two + (engine == "ours" ? [6, 7] : [5, 8]) : two
+    }
 }
 
 /// A reply both engines follow: the prompt's tokens, which each engine's own tokenizer has to give as well, and the
@@ -159,6 +177,8 @@ public struct GuessRecord: Codable, Sendable, Equatable {
     public var noisy = false
     /// What our guesses are scored with; nil where nothing guesses with such a choice (llama.cpp, plain writing).
     public var head: String?
+    /// How this engine copies, in the copying arm.
+    public var copying: String?
     public var prompt: Int?
     /// The kind of text the prompt asks for.
     public var text: String?
@@ -208,21 +228,31 @@ public struct GuessSpeedRun {
     let turn: Int
     let plan: GuessPlan
     let head: String?
+    let copying: String?
+    /// The prompts the numbers point into.
+    let asked: [ReplyPrompt]
     let pause: (Double) -> Void
+    /// The machine's thermal state; above 0 a timing is not to be trusted.
+    let thermal: () -> Int
     let emit: (GuessRecord) -> Void
 
     public init(engine: String, arm: GuessArm, mode: ReplyMode, turn: Int, plan: GuessPlan, head: String? = nil,
+                copying: String? = nil, asked: [ReplyPrompt] = ReplyPrompt.all,
                 pause: @escaping (Double) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                thermal: @escaping () -> Int = { ProcessInfo.processInfo.thermalState.rawValue },
                 emit: @escaping (GuessRecord) -> Void) {
         (self.engine, self.arm, self.mode, self.turn, self.plan) = (engine, arm, mode, turn, plan)
         (self.head, self.pause, self.emit) = (head, pause, emit)
+        (self.copying, self.asked, self.thermal) = (copying, asked, thermal)
     }
 
     private func record(_ kind: GuessRecord.Kind) -> GuessRecord {
         var record = GuessRecord(kind: kind, engine: engine, arm: arm, mode: mode, turn: turn)
         record.quick = plan.quick
         record.head = head
-        record.thermal = ProcessInfo.processInfo.thermalState.rawValue
+        record.copying = copying
+        record.thermal = thermal()
+        record.noisy = (record.thermal ?? 0) > 0
         return record
     }
 
@@ -237,10 +267,11 @@ public struct GuessSpeedRun {
         for prompt in prompts {
             pause(plan.rest)
             var record = record(.reply)
-            (record.prompt, record.text) = (prompt, ReplyPrompt.all[prompt].kind)
+            (record.prompt, record.text) = (prompt, asked[prompt].kind)
             record.take(try reply(prompt))
             // A machine that warmed up while the reply was written counts too.
-            record.thermal = max(record.thermal ?? 0, ProcessInfo.processInfo.thermalState.rawValue)
+            record.thermal = max(record.thermal ?? 0, thermal())
+            record.noisy = (record.thermal ?? 0) > 0
             emit(record)
         }
         var memory = record(.memory)

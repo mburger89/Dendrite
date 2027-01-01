@@ -27,6 +27,27 @@ public protocol SpeedEngine {
     func reset() throws
 }
 
+/// What a session's writing took.
+public struct SessionWrite: Sendable {
+    public var written: [Int32]
+    /// From each written token to the next, so one less than the tokens.
+    public var stepMs: [Double]
+    /// The session's own figure, which starts at the first picked token.
+    public var writeSeconds: Double
+    /// The clock around the writing call.
+    public var callMs: Double
+
+    public init(written: [Int32], stepMs: [Double], writeSeconds: Double, callMs: Double) {
+        (self.written, self.stepMs, self.writeSeconds, self.callMs) = (written, stepMs, writeSeconds, callMs)
+    }
+}
+
+public protocol SpeedSession {
+    /// From an empty sequence: reads all of `prompt` but its last token, untimed, then times the writing of `limit`
+    /// tokens after that one.
+    func write(after prompt: [Int32], limit: Int) throws -> SessionWrite
+}
+
 public func milliseconds(_ body: () throws -> Void) rethrows -> Double {
     let start = DispatchTime.now().uptimeNanoseconds
     try body()
@@ -55,26 +76,41 @@ public struct SpeedRun {
     /// Seconds of rest before every timed reading, so that each starts from a GPU as cool as the others'.
     let rest: Double
     let pause: (Double) -> Void
+    /// The machine's thermal state; above 0 a timing is not to be trusted.
+    let thermal: () -> Int
     let emit: (SpeedRecord) -> Void
 
     public init(engine: any SpeedEngine, name: String, turn: Int, plan: SpeedPlan, rest: Double = 15,
                 pause: @escaping (Double) -> Void = { Thread.sleep(forTimeInterval: $0) },
+                thermal: @escaping () -> Int = { ProcessInfo.processInfo.thermalState.rawValue },
                 emit: @escaping (SpeedRecord) -> Void) {
         (self.engine, self.name, self.turn, self.plan, self.emit) = (engine, name, turn, plan, emit)
-        (self.rest, self.pause) = (rest, pause)
+        (self.rest, self.pause, self.thermal) = (rest, pause, thermal)
     }
 
     private func record(_ part: SpeedPart, _ kind: SpeedRecord.Kind, _ label: String) -> SpeedRecord {
         var record = SpeedRecord(engine: name, part: part, turn: turn, kind: kind, label: label)
         record.quick = plan.quick
-        record.thermal = ProcessInfo.processInfo.thermalState.rawValue
+        record.thermal = thermal()
         return record
+    }
+
+    /// What a warm machine timed is noisy, whatever its spread: it is run again.
+    private func send(_ record: SpeedRecord) {
+        var record = record
+        let warmest = max(record.thermal ?? 0, record.thermals.max() ?? 0, thermal())
+        record.thermal = warmest
+        record.noisy = record.noisy || warmest > 0
+        emit(record)
     }
 
     /// The cases of one part. The load is recorded by whoever loaded, with `memory`.
     public func run(_ part: SpeedPart) throws {
         switch part {
-        case .write: try write()
+        case .write: try write(part, "write")
+        case .write2000: try write(part, "write 2000")
+        case .write6000: try write(part, "write 6000")
+        case .session6000: throw SpeedError.sessionPart
         case .check: try check()
         case .read512, .read2000, .read8000: try read(part)
         case .pause: try pauseCost()
@@ -82,11 +118,24 @@ public struct SpeedRun {
         }
     }
 
+    /// The session part: as `write-6000`, through a session, which holds the model instead of an engine.
+    public func run(_ session: any SpeedSession) throws {
+        let part = SpeedPart.session6000
+        let prompt = Array(plan.tokens()[0..<(plan.writingPrompt(part) ?? 0)])
+        try steady(block: plan.writeBlock) {
+            var record = record(part, .session, "session \(prompt.count)")
+            let write = try session.write(after: prompt, limit: plan.writeTokens)
+            (record.written, record.wallMs) = (write.written, write.stepMs)
+            (record.seconds, record.callMs) = (write.writeSeconds, write.callMs)
+            return [record]
+        }
+    }
+
     public func memory(_ part: SpeedPart, kind: SpeedRecord.Kind, seconds: Double? = nil) {
         var record = record(part, kind, kind == .load ? "load" : "memory")
         record.seconds = seconds
         (record.allocatedBytes, record.footprintBytes) = memoryHeld()
-        emit(record)
+        send(record)
     }
 
     /// One step and then the keep, with the keep's time beside the step's.
@@ -124,24 +173,28 @@ public struct SpeedRun {
         for var record in best {
             record.attempts = attempts
             record.noisy = (record.spread ?? 0) > TimedRuns.largestCleanSpread
-            emit(record)
+            send(record)
         }
     }
 
-    /// An empty sequence with the prompt read in one step. Returns the model's pick after it.
-    private func prompt(_ tokens: [Int32]) throws -> Int32 {
+    /// An empty sequence with the first `count` tokens read, in steps of at most 512. Returns the model's pick after them.
+    private func prompt(_ tokens: [Int32], _ count: Int) throws -> Int32 {
         try engine.reset()
-        let step = try engine.step(Array(tokens[0..<plan.promptTokens]), allScored: false)
-        guard let pick = step.picks.last else { throw SpeedError.noPick }
+        var start = 0, picks: [Int32] = []
+        for size in plan.readSteps(count) {
+            picks = try engine.step(Array(tokens[start..<start + size]), allScored: false).picks
+            start += size
+        }
+        guard let pick = picks.last else { throw SpeedError.noPick }
         return pick
     }
 
     /// Greedy writing: each step reads the token the one before picked.
-    private func write() throws {
-        let tokens = plan.tokens()
+    private func write(_ part: SpeedPart, _ label: String) throws {
+        let tokens = plan.tokens(), count = plan.writingPrompt(part) ?? plan.promptTokens
         try steady(block: plan.writeBlock) {
-            var record = record(.write, .write, "write")
-            var next = try prompt(tokens)
+            var record = record(part, .write, label)
+            var next = try prompt(tokens, count)
             for i in 0..<plan.writeWarmUps + plan.writeTokens {
                 let step = try engine.step([next], allScored: false)
                 if i >= plan.writeWarmUps {
@@ -171,7 +224,7 @@ public struct SpeedRun {
                 (record.rows, record.kept) = (check.rows, check.kept)
                 return record
             }
-            _ = try prompt(tokens)
+            _ = try prompt(tokens, plan.promptTokens)
             var position = plan.promptTokens
             for turn in 0..<plan.checkWarmUps + plan.checkRuns {
                 for (i, check) in plan.checks.enumerated() {
@@ -215,7 +268,7 @@ public struct SpeedRun {
         record.extraMs.append(steps.reduce(0) { $0 + $1.extraMs })
         record.stepWallMs += steps.map(\.wallMs)
         record.stepGpuMs += gpu
-        record.thermals.append(ProcessInfo.processInfo.thermalState.rawValue)
+        record.thermals.append(thermal())
     }
 
     /// The last row of each step scored. A set of runs spread over 5 % is run again, but every run stays in the
@@ -239,7 +292,7 @@ public struct SpeedRun {
             record.attempts = attempts
             record.spread = spread(record)
             record.noisy = (record.spread ?? 0) > TimedRuns.largestCleanSpread
-            emit(record)
+            send(record)
         }
     }
 
@@ -248,7 +301,7 @@ public struct SpeedRun {
     private func pauseCost() throws {
         let tokens = plan.tokens()
         func oneToken(idle: Double) throws -> SpeedStep {
-            _ = try prompt(tokens)
+            _ = try prompt(tokens, plan.promptTokens)
             if idle > 0 { pause(idle) }
             return try engine.step([tokens[plan.promptTokens]], allScored: false)
         }
@@ -272,7 +325,7 @@ public struct SpeedRun {
             var record = record(.steady, .steady, rested ? "rested" : "back to back")
             (record.tokens, record.rest) = (plan.stepTokens, rested ? rest : 0)
             add(try reading(plan.stepTokens, tokens, rest: rested ? rest : 0), to: &record)
-            emit(record)
+            send(record)
         }
     }
 }
@@ -284,5 +337,11 @@ public func requireGPULock() throws {
 
 public enum SpeedError: Error, CustomStringConvertible {
     case noPick
-    public var description: String { "a step gave no pick" }
+    case sessionPart
+    public var description: String {
+        switch self {
+        case .noPick: "a step gave no pick"
+        case .sessionPart: "session-6000 is run through a session, in a process of its own"
+        }
+    }
 }

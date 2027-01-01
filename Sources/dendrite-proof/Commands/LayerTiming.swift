@@ -38,9 +38,10 @@ enum LayerTiming: ProofCommand {
         let captures = (try option("captures", in: arguments) ?? environment["DENDRITE_CAPTURES"])
             .map { URL(fileURLWithPath: $0) }
 
+        let file = try GGUFFile(url: URL(fileURLWithPath: model))
+        try requireQwen35(file, for: name)
         let gpu = try GPU()
         let stream = try CommandStream(gpu: gpu)
-        let file = try GGUFFile(url: URL(fileURLWithPath: model))
         let layer = try DeltaNetLayer(gpu: gpu, file: file, index: 0, heads: QwenConfiguration(file: file).heads,
                                       maxGuesses: guesses)
         layer.path = chosen

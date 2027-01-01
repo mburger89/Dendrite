@@ -1,4 +1,5 @@
 import DendriteGGUF
+import DendriteTestSupport
 import Testing
 @testable import dendrite_proof
 
@@ -10,6 +11,10 @@ import Testing
         for (name, tensor) in tiny.tensors where name.hasPrefix("blk.3.") {
             tiny.tensors[name] = nil
             tiny.tensors["blk.5." + name.dropFirst("blk.3.".count)] = tensor
+        }
+        // The two layers in between have to be there too: every layer of a file is checked.
+        for (name, tensor) in tiny.tensors where name.hasPrefix("blk.0.") {
+            for index in [3, 4] { tiny.tensors["blk.\(index)." + name.dropFirst("blk.0.".count)] = tensor }
         }
         tiny.integers["block_count"] = 6
         return tiny

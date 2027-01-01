@@ -96,6 +96,7 @@ final class Recorder {
 
     /// The files a node gives: usually one, none for most nodes, several for attention and the delta-net.
     private func captures(_ t: Tensor) -> [(String, () throws -> ([Int], [Float]))] {
+        guard shape.architecture == .qwen35 else { return plainCaptures(t) }
         var result: [(String, () throws -> ([Int], [Float]))] = []
         let name = t.name
         if let file = isDrafter ? names.drafter(name) : names.target(name) {
@@ -130,7 +131,7 @@ final class Recorder {
     }
 
     /// Rows of the cache view a flash attention node reads, [cells, heads, 256] for the cells before this step.
-    private func stored(_ t: Tensor) throws -> ([Int], [Float]) {
+    func stored(_ t: Tensor) throws -> ([Int], [Float]) {
         // The node's source is the cache view permuted to [256, cells, heads].
         let (width, cells, heads) = (t.ne[0], t.ne[1], t.ne[2])
         guard cells >= index.depth else { throw CheckError("cache view of \(cells) cells for depth \(index.depth)") }

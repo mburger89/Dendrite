@@ -127,11 +127,14 @@ Q8_0), 192 (9B with guessing) and 61 (4B), against half precision's limit of 655
 
 ### How it was measured
 
-    scripts/speed-compare.sh RAW
-    .build/release/dendrite-proof speed-summary --file RAW
+    DENDRITE_MODELS=<folder> scripts/speed-compare.sh --files 27b-q4,9b-q8,9b-q8-mtp,4b-q4 DIR write check read-512 read-2000 read-8000
+    .build/release/dendrite-proof speed-summary --file DIR/<name>.speed.raw
     scripts/guess-compare.sh RAW
     .build/release/dendrite-proof guess-summary --file RAW
 
+- The first command is the script's form today. It writes a raw file for each model and runs four turns an engine. The
+  figures here were made with its older form: one raw file and one model at a time, and for writing and checks two turns
+  an engine.
 - M6, 25 and 26 December 2026, code at 8cf52d5, release builds, llama.cpp b13468. Later commits change tests, the
   measuring and checking tools, comments and two details of loading a model, but no kernel's arithmetic.
 - One process at a time, engines in turns, context 8192, made-up tokens for reading and writing. No guessing model in

@@ -1,4 +1,5 @@
 import Accelerate
+import DendriteTestSupport
 import Foundation
 import DendriteGGUF
 import DendriteOps

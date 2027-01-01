@@ -7,7 +7,7 @@ public struct SpeedRecord: Codable, Sendable, Equatable {
         case load
         /// The memory held after the part's cases.
         case memory
-        case write, check, read, pause, steady
+        case write, check, read, pause, steady, session
     }
 
     public var engine: String
@@ -44,6 +44,9 @@ public struct SpeedRecord: Codable, Sendable, Equatable {
     public var thermals: [Int] = []
     /// Seconds of rest before each timed reading.
     public var rest: Double?
+    /// Of the session part: the clock around the writing call. `wallMs` has the time from each token to the next, and
+    /// `seconds` the session's own `writeSeconds`.
+    public var callMs: Double?
 
     public init(engine: String, part: SpeedPart, turn: Int, kind: Kind, label: String) {
         (self.engine, self.part, self.turn, self.kind, self.label) = (engine, part, turn, kind, label)

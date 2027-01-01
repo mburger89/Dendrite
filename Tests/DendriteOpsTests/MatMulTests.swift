@@ -41,9 +41,10 @@ private func activations(rows: Int, inputs: Int, seed: UInt64) -> [Float] {
     return (0..<rows * inputs).map { _ in Float.random(in: -1...1, using: &random) }
 }
 
-private func check(_ file: GGUFFile, _ name: String, rows: [Int], label: String, skip: Int = 16) throws {
+private func check(_ file: GGUFFile, _ name: String, rows: [Int], label: String, skip: Int = 16,
+                   rowSimdgroups: Int? = nil) throws {
     let gpu = try GPU()
-    let matmul = try MatMul(gpu: gpu)
+    let matmul = try MatMul(gpu: gpu, rowSimdgroups: rowSimdgroups)
     let w = try WeightMatrix(gpu: gpu, file: file, name: name)
     let info = try file.tensor(name)
     let most = rows.max() ?? 1
@@ -147,6 +148,30 @@ func theMeasuredRowSplitsOfQ5AndQ6MatchTheReference(type: TensorType, inputs: In
     let file = try matrixFile(type, inputs: inputs, outputs: outputs,
                               bytes: randomBytes(type, elements: inputs * outputs, using: &random))
     try check(file, "w", rows: [1, 2], label: "\(type), \(inputs) wide")
+}
+
+/// The split the speed measurements try in place of the table's, for both row kernels: the answers stay right, and
+/// nothing else changes.
+@Test(arguments: [(TensorType.q6_K, 3584, 8), (.q4_K, 3584, 6), (.q6_K, 2560, 2)])
+func aTriedRowSplitMatchesTheReference(type: TensorType, inputs: Int, simdgroups: Int) throws {
+    let kernel = try MatMulRow(gpu: try GPU())
+    let usual = kernel.split(type, inputs: inputs)
+    kernel.tried = simdgroups
+    #expect(usual == MatMulRow.simdgroups(type, inputs: inputs) && kernel.split(type, inputs: inputs) == simdgroups)
+    var random = Random(41)
+    let file = try matrixFile(type, inputs: inputs, outputs: 33,
+                              bytes: randomBytes(type, elements: inputs * 33, using: &random))
+    try check(file, "w", rows: [1], label: "\(type), \(inputs) wide, \(simdgroups) simdgroups", rowSimdgroups: simdgroups)
+}
+
+/// The split a matrix's pipeline really shares a row among, which a measurement prints beside its figure.
+@Test func theSplitThatIsUsedIsSaid() throws {
+    var random = Random(43)
+    let file = try matrixFile(.q6_K, inputs: 256, outputs: 33, bytes: randomBytes(.q6_K, elements: 256 * 33, using: &random))
+    let gpu = try GPU()
+    let w = try WeightMatrix(gpu: gpu, file: file, name: "w")
+    #expect(try MatMul(gpu: gpu, rowSimdgroups: 8).rowSplit(w) == 8)
+    #expect(try MatMul(gpu: gpu, rowSimdgroups: nil).rowSplit(w) == MatMulRow.simdgroups(.q6_K, inputs: 256))
 }
 
 /// Buffers need only start on 4 bytes, so offsets that are 4 modulo 16 have to work too.
